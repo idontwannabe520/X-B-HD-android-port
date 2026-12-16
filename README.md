@@ -16,7 +16,7 @@ This source matches version 1.3.
 | --- | --- | --- |
 | iQOO Neo 8 Pro (Dimensity 9200+) | Built-in | Playable, close to 60 FPS at 1080p with 4x antialiasing (version 0.13) |
 | Samsung S22+ (Snapdragon 8 Gen 1) | Turnip (custom) | Works well (version 1.2) |
-| Samsung S22+ (Snapdragon 8 Gen 1) | Built-in | Scrambled picture in 1.2. Version 1.3 has fixes that are not confirmed on a phone yet |
+| Samsung S22+ (Snapdragon 8 Gen 1) | Built-in | Not usable: scrambled picture in 1.2 and 1.3 |
 
 | Part | State |
 | --- | --- |
@@ -28,9 +28,9 @@ This source matches version 1.3.
 
 ### Snapdragon phones
 
-A Turnip driver is recommended for now. Put a driver package (`.zip`, the adrenotools type that emulators use) on the phone and choose it under **Extras > GPU driver**. No driver is included here. If a custom driver does not start, the app goes back to the built-in one.
+Use a Turnip driver. On the phone tested, the built-in Qualcomm driver scrambles the picture (blocks in the wrong place, white areas), and the cause is not known. Put a driver package (`.zip`, the adrenotools type that emulators use) on the phone and choose it under **Extras > GPU driver**. No driver is included here. If a custom driver does not start, the app goes back to the built-in one.
 
-With the built-in driver, **Extras > Snapdragon mode** trades speed for safety. Start with **Safest**.
+**Extras > Snapdragon mode** was added in 1.3 to work around this with the built-in driver. It did not help in any setting.
 
 ## How it works
 
