@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.xbladesport.game" android:versionCode="17" android:versionName="1.1">
+  <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34"/>
+  <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+  <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true"/>
+  <application android:label="X-Blades" android:hasCode="false" android:extractNativeLibs="true" android:allowBackup="false" android:isGame="true" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+    <activity android:name="android.app.NativeActivity" android:exported="true" android:launchMode="singleTask" android:screenOrientation="sensorLandscape" android:configChanges="orientation|keyboard|keyboardHidden|navigation|screenSize|smallestScreenSize|screenLayout|uiMode|density|touchscreen">
+      <meta-data android:name="android.app.lib_name" android:value="main"/>
+      <meta-data android:name="android.max_aspect" android:value="2.5"/>
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+  </application>
+</manifest>

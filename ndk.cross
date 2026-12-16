@@ -1,0 +1,14 @@
+[binaries]
+c = ['@PORT@/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang']
+cpp = ['@PORT@/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++']
+ar = '@PORT@/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar'
+strip = '@PORT@/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+[built-in options]
+cpp_args = ['-include','cstdint','-include','cstdio','-w','-I@PORT@/third/sdlinc','-Wno-error']
+c_args = ['-w','-I@PORT@/third/sdlinc']
+cpp_link_args = ['-L@PORT@/build/n','-static-libstdc++','-Wl,-z,max-page-size=16384']

@@ -1,0 +1,1379 @@
+diff --git a/src/d3d9/d3d9_config.h b/src/d3d9/d3d9_config.h
+index 4a882e9..137fdf9 100644
+--- a/src/d3d9/d3d9_config.h
++++ b/src/d3d9/d3d9_config.h
+@@ -5,9 +5,9 @@ namespace dxvk::config {
+     constexpr bool FullValidation = false;
+     constexpr bool FloatEmulationByDefault = false;
+     constexpr bool FixedFunctionEnabled = true;
+-    constexpr bool HazardTrackingEnabled = false;
++    constexpr bool HazardTrackingEnabled = true;
+     constexpr bool ManagedUploadTrackingEnabled = true;
+-    constexpr bool MipGenTrackingEnabled = false;
++    constexpr bool MipGenTrackingEnabled = true;
+     constexpr bool SWVPEnabled = false;
+ 
+ }
+\ No newline at end of file
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 7af7f51..618bc0e 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -1250,6 +1250,18 @@ namespace dxvk {
+     if (m_state.renderTargets[RenderTargetIndex] == rt)
+       return D3D_OK;
+ 
++    // Mobile GPUs: build the mips of a finished target now, not in the middle of a later pass
++    if (TilerOpt() && m_state.renderTargets[RenderTargetIndex] != nullptr) {
++      D3D9CommonTexture* old = m_state.renderTargets[RenderTargetIndex]->GetCommonTexture();
++      if (old->IsAutomaticMip() && old->NeedsMipGen() && old != texInfo) {
++        EmitGenerateMips(old);
++        MarkTextureMipsUnDirty(old);
++      }
++    }
++
++    if (RenderTargetIndex == 0)
++      m_depthUsed = m_depthClearPending;
++
+     // Do a strong flush if the first render target is changed.
+     FlushImplicit(RenderTargetIndex == 0 ? TRUE : FALSE);
+     m_flags.set(D3D9DeviceFlag::DirtyFramebuffer);
+@@ -1334,6 +1346,8 @@ namespace dxvk {
+     }
+ 
+     m_state.depthStencil = ds;
++    m_depthUsed = false;
++    m_depthClearPending = false;
+ 
+     UpdateActiveHazardsDS(UINT32_MAX);
+ 
+@@ -1498,8 +1512,27 @@ namespace dxvk {
+       VkOffset3D         offset,
+       VkExtent3D         extent) {
+       // Clear depth if we need to.
+-      if (depthAspectMask != 0)
+-        ClearImageView(alignment, offset, extent, m_state.depthStencil->GetDepthStencilView(), depthAspectMask, clearValueDepth);
++      if (depthAspectMask != 0) {
++        VkExtent3D depthExtent = extent;
++
++        // A depth buffer larger than the render target: nothing can be drawn in the
++        // excess area, so clear it all, which can be folded into the next render pass.
++        if (TilerOpt() && m_state.renderTargets[0] != nullptr && !offset.x && !offset.y) {
++          auto rtSize = m_state.renderTargets[0]->GetSurfaceExtent();
++
++          if (extent.width >= rtSize.width && extent.height >= rtSize.height)
++            depthExtent = m_state.depthStencil->GetDepthStencilView()->mipLevelExtent(0);
++        }
++
++        m_depthClearPending = true;
++
++        if (!m_depthUsed) {
++          m_depthUsed = true;
++          m_flags.set(D3D9DeviceFlag::DirtyFramebuffer);
++        }
++
++        ClearImageView(alignment, offset, depthExtent, m_state.depthStencil->GetDepthStencilView(), depthAspectMask, clearValueDepth);
++      }
+ 
+       // Clear render targets if we need to.
+       if (Flags & D3DCLEAR_TARGET) {
+@@ -3833,11 +3866,20 @@ namespace dxvk {
+ 
+   DxvkDeviceFeatures D3D9DeviceEx::GetDeviceFeatures(const Rc<DxvkAdapter>& adapter) {
+     DxvkDeviceFeatures supported = adapter->features();
++    if (getenv("XB_WEAKGPU")) { auto& f = supported.core.features; f.geometryShader = f.shaderClipDistance = f.shaderCullDistance = f.depthClamp = f.fillModeNonSolid = f.textureCompressionBC = f.multiViewport = f.shaderStorageImageWriteWithoutFormat = f.fragmentStoresAndAtomics = f.vertexPipelineStoresAndAtomics = f.pipelineStatisticsQuery = f.variableMultisampleRate = f.shaderImageGatherExtended = VK_FALSE; if (getenv("XB_WEAKGPU")[0] == 0x32) supported.extRobustness2 = {}; f.depthClamp = f.shaderStorageImageWriteWithoutFormat = VK_TRUE; supported.extDepthClipEnable.depthClipEnable = VK_FALSE; supported.extCustomBorderColor = {}; }
++    g_xbClipDistance = supported.core.features.shaderClipDistance; g_xbDepthClamp = supported.core.features.depthClamp; g_xbBC = supported.core.features.textureCompressionBC;
++    if (!g_xbBC && getenv("XB_ASTC")) {
++      VkFormatProperties astc = adapter->formatProperties(VK_FORMAT_ASTC_4x4_UNORM_BLOCK);
++      // XB_ASTC=2 is a test mode for PCs: the same path, but with BC3 blocks
++      g_xbASTC = getenv("XB_ASTC")[0] == '2' ? 2
++        : supported.core.features.textureCompressionASTC_LDR && (astc.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? 1 : 0;
++    }
++    Logger::info(str::format("XB features: ASTC ", g_xbASTC, " BC ", supported.core.features.textureCompressionBC, " clipdist ", supported.core.features.shaderClipDistance, " depthclamp ", supported.core.features.depthClamp, " geom ", supported.core.features.geometryShader, " multivp ", supported.core.features.multiViewport, " fillmode ", supported.core.features.fillModeNonSolid));
+     DxvkDeviceFeatures enabled = {};
+ 
+     // Geometry shaders are used for some meta ops
+-    enabled.core.features.geometryShader = VK_TRUE;
+-    enabled.core.features.robustBufferAccess = VK_TRUE;
++    enabled.core.features.geometryShader = supported.core.features.geometryShader;
++    enabled.core.features.robustBufferAccess = supported.core.features.robustBufferAccess;
+     enabled.extRobustness2.robustBufferAccess2 = supported.extRobustness2.robustBufferAccess2;
+ 
+     enabled.extMemoryPriority.memoryPriority = supported.extMemoryPriority.memoryPriority;
+@@ -3854,34 +3896,35 @@ namespace dxvk {
+     enabled.core.features.vertexPipelineStoresAndAtomics = supported.core.features.vertexPipelineStoresAndAtomics;
+ 
+     // DXVK Meta
+-    enabled.core.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+-    enabled.core.features.imageCubeArray = VK_TRUE;
++    enabled.core.features.shaderStorageImageWriteWithoutFormat = supported.core.features.shaderStorageImageWriteWithoutFormat;
++    enabled.core.features.imageCubeArray = supported.core.features.imageCubeArray;
+ 
+     // SM1 level hardware
+-    enabled.core.features.depthClamp = VK_TRUE;
+-    enabled.core.features.depthBiasClamp = VK_TRUE;
+-    enabled.core.features.fillModeNonSolid = VK_TRUE;
++    enabled.core.features.depthClamp = supported.core.features.depthClamp;
++    enabled.core.features.depthBiasClamp = supported.core.features.depthBiasClamp;
++    enabled.core.features.fillModeNonSolid = supported.core.features.fillModeNonSolid;
+     enabled.core.features.pipelineStatisticsQuery = supported.core.features.pipelineStatisticsQuery;
+-    enabled.core.features.sampleRateShading = VK_TRUE;
++    enabled.core.features.sampleRateShading = supported.core.features.sampleRateShading;
+     enabled.core.features.samplerAnisotropy = supported.core.features.samplerAnisotropy;
+-    enabled.core.features.shaderClipDistance = VK_TRUE;
+-    enabled.core.features.shaderCullDistance = VK_TRUE;
++    enabled.core.features.shaderClipDistance = supported.core.features.shaderClipDistance;
++    enabled.core.features.shaderCullDistance = supported.core.features.shaderCullDistance;
+ 
+     // Ensure we support real BC formats and unofficial vendor ones.
+-    enabled.core.features.textureCompressionBC = VK_TRUE;
++    enabled.core.features.textureCompressionBC = supported.core.features.textureCompressionBC;
++    enabled.core.features.textureCompressionASTC_LDR = supported.core.features.textureCompressionASTC_LDR;
+ 
+     enabled.extDepthClipEnable.depthClipEnable = supported.extDepthClipEnable.depthClipEnable;
+     enabled.extHostQueryReset.hostQueryReset = supported.extHostQueryReset.hostQueryReset;
+ 
+     // SM2 level hardware
+-    enabled.core.features.occlusionQueryPrecise = VK_TRUE;
++    enabled.core.features.occlusionQueryPrecise = supported.core.features.occlusionQueryPrecise;
+ 
+     // SM3 level hardware
+-    enabled.core.features.multiViewport = VK_TRUE;
+-    enabled.core.features.independentBlend = VK_TRUE;
++    enabled.core.features.multiViewport = supported.core.features.multiViewport;
++    enabled.core.features.independentBlend = supported.core.features.independentBlend;
+ 
+     // D3D10 level hardware supports this in D3D9 native.
+-    enabled.core.features.fullDrawIndexUint32 = VK_TRUE;
++    enabled.core.features.fullDrawIndexUint32 = supported.core.features.fullDrawIndexUint32;
+ 
+     // Enable depth bounds test if we support it.
+     enabled.core.features.depthBounds = supported.core.features.depthBounds;
+@@ -5428,7 +5471,7 @@ namespace dxvk {
+         m_state.renderTargets[i]->GetRenderTargetLayout() };
+     }
+ 
+-    if (m_state.depthStencil != nullptr) {
++    if (m_state.depthStencil != nullptr && (m_depthUsed || !TilerOpt())) {
+       const DxvkImageCreateInfo& dsImageInfo = m_state.depthStencil->GetCommonTexture()->GetImage()->info();
+       const bool depthWrite = m_state.renderStates[D3DRS_ZWRITEENABLE];
+ 
+@@ -5958,6 +6001,13 @@ namespace dxvk {
+ 
+     UpdateFog();
+ 
++    m_depthClearPending = false;
++
++    if (!m_depthUsed && DepthNeeded()) {
++      m_depthUsed = true;
++      m_flags.set(D3D9DeviceFlag::DirtyFramebuffer);
++    }
++
+     if (m_flags.test(D3D9DeviceFlag::DirtyFramebuffer))
+       BindFramebuffer();
+ 
+@@ -7216,4 +7266,50 @@ namespace dxvk {
+     return D3D_OK;
+   }
+ 
++
++  void D3D9DeviceEx::XbResolveDepth(IDirect3DSurface9* pSrc, IDirect3DSurface9* pDst) {
++    D3D9DeviceLock lock = LockDevice();
++
++    Rc<DxvkImage> src = static_cast<D3D9Surface*>(pSrc)->GetCommonTexture()->GetImage();
++    Rc<DxvkImage> dst = static_cast<D3D9Surface*>(pDst)->GetCommonTexture()->GetImage();
++
++    EmitCs([cSrc = src, cDst = dst] (DxvkContext* ctx) {
++      VkImageAspectFlags aspect = imageFormatInfo(cSrc->info().format)->aspectMask;
++      VkImageResolve region = { };
++      region.srcSubresource = { aspect, 0, 0, 1 };
++      region.dstSubresource = { aspect, 0, 0, 1 };
++      region.extent = cSrc->info().extent;
++
++      ctx->resolveDepthStencilImage(cDst, cSrc, region,
++        VK_RESOLVE_MODE_SAMPLE_ZERO_BIT_KHR, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT_KHR);
++    });
++  }
++
++
++  void D3D9DeviceEx::XbDiscard(IDirect3DSurface9* pSurface) {
++    D3D9DeviceLock lock = LockDevice();
++
++    auto surface = static_cast<D3D9Surface*>(pSurface);
++    auto view = surface->GetRenderTargetView(false);
++
++    if (view != nullptr) {
++      EmitCs([cView = view] (DxvkContext* ctx) {
++        ctx->discardImageView(cView, VK_IMAGE_ASPECT_COLOR_BIT);
++      });
++    }
++  }
++
++}
++
++
++extern "C" {
++
++  DLLEXPORT void xb_resolve_depth(IDirect3DDevice9* dev, IDirect3DSurface9* src, IDirect3DSurface9* dst) {
++    static_cast<dxvk::D3D9DeviceEx*>(dev)->XbResolveDepth(src, dst);
++  }
++
++  DLLEXPORT void xb_discard(IDirect3DDevice9* dev, IDirect3DSurface9* s) {
++    static_cast<dxvk::D3D9DeviceEx*>(dev)->XbDiscard(s);
++  }
++
+ }
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index 5726041..dbcb220 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -92,7 +92,7 @@ namespace dxvk {
+     constexpr static uint32_t DefaultFrameLatency = 3;
+     constexpr static uint32_t MaxFrameLatency     = 20;
+ 
+-    constexpr static uint32_t MinFlushIntervalUs = 750;
++    constexpr static uint32_t MinFlushIntervalUs = 2500;
+     constexpr static uint32_t IncFlushIntervalUs = 250;
+     constexpr static uint32_t MaxPendingSubmits = 6;
+ 
+@@ -756,6 +756,27 @@ namespace dxvk {
+ 
+     void MarkTextureMipsDirty(D3D9CommonTexture* pResource);
+ 
++  public:
++    // Port helpers: resolve a multisampled depth buffer, forget the contents of a target
++    void XbResolveDepth(IDirect3DSurface9* pSrc, IDirect3DSurface9* pDst);
++    void XbDiscard(IDirect3DSurface9* pSurface);
++
++    // Tile based GPUs: every render pass loads and stores all bound targets,
++    // so keep passes together and leave out targets that are not used.
++    static bool TilerOpt() {
++      static const bool on = getenv("XB_OLDGFX") == nullptr;
++      return on;
++    }
++
++    bool DepthNeeded() const {
++      const auto& rs = m_state.renderStates;
++      bool depth = rs[D3DRS_ZENABLE] && (rs[D3DRS_ZFUNC] != D3DCMP_ALWAYS || rs[D3DRS_ZWRITEENABLE]);
++      return depth || rs[D3DRS_STENCILENABLE];
++    }
++
++    bool m_depthUsed = false;
++    bool m_depthClearPending = false;
++
+     void MarkTextureMipsUnDirty(D3D9CommonTexture* pResource);
+ 
+     void MarkTextureUploaded(D3D9CommonTexture* pResource);
+diff --git a/src/d3d9/d3d9_fixed_function.cpp b/src/d3d9/d3d9_fixed_function.cpp
+index e1f9b53..7091e70 100644
+--- a/src/d3d9/d3d9_fixed_function.cpp
++++ b/src/d3d9/d3d9_fixed_function.cpp
+@@ -1178,7 +1178,7 @@ namespace dxvk {
+     m_module.opStore(m_vs.out.POINTSIZE, pointSize);
+ 
+     if (m_vsKey.Data.Contents.VertexClipping)
+-      emitVsClipping(vtx);
++      if (g_xbClipDistance) emitVsClipping(vtx);
+   }
+ 
+ 
+@@ -1437,7 +1437,7 @@ namespace dxvk {
+     setupRenderStateInfo();
+ 
+     // VS Caps
+-    m_module.enableCapability(spv::CapabilityClipDistance);
++    if (g_xbClipDistance) m_module.enableCapability(spv::CapabilityClipDistance);
+ 
+     emitLightTypeDecl();
+     emitBaseBufferDecl();
+diff --git a/src/d3d9/d3d9_format.cpp b/src/d3d9/d3d9_format.cpp
+index 424d041..8cb2552 100644
+--- a/src/d3d9/d3d9_format.cpp
++++ b/src/d3d9/d3d9_format.cpp
+@@ -216,9 +216,10 @@ namespace dxvk {
+         VK_FORMAT_BC3_SRGB_BLOCK,
+         VK_IMAGE_ASPECT_COLOR_BIT };
+ 
++      // The port converts all DXT data to ASTC blocks on GPUs without BC support
+       case D3D9Format::DXT5: return {
+-        VK_FORMAT_BC3_UNORM_BLOCK,
+-        VK_FORMAT_BC3_SRGB_BLOCK,
++        g_xbASTC == 1 ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK,
++        g_xbASTC == 1 ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_BC3_SRGB_BLOCK,
+         VK_IMAGE_ASPECT_COLOR_BIT };
+ 
+       case D3D9Format::D16_LOCKABLE: return {
+@@ -441,6 +442,7 @@ namespace dxvk {
+       VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+       VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+ 
++    if (getenv("XB_NOD24")) m_d24s8Support = false;
+     // NVIDIA do not support 16-bit depth buffers with stencil on Vulkan,
+     // so we have to fall back to a 32-bit depth format.
+     m_d16s8Support = CheckImageFormatSupport(adapter, VK_FORMAT_D16_UNORM_S8_UINT,
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index 673ac04..fca3e82 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -863,6 +863,16 @@ namespace dxvk {
+       m_backBuffers[i]->Swap(m_backBuffers[i - 1].ptr());
+ 
+     m_parent->m_flags.set(D3D9DeviceFlag::DirtyFramebuffer);
++    m_parent->m_depthUsed = false;
++
++    // With DISCARD the next back buffer has undefined contents: do not load them
++    if (D3D9DeviceEx::TilerOpt() && m_presentParams.SwapEffect == D3DSWAPEFFECT_DISCARD) {
++      m_parent->EmitCs([
++        cView = m_backBuffers[0]->GetRenderTargetView(false)
++      ] (DxvkContext* ctx) {
++        ctx->discardImageView(cView, VK_IMAGE_ASPECT_COLOR_BIT);
++      });
++    }
+   }
+ 
+ 
+@@ -894,7 +904,7 @@ namespace dxvk {
+     // Recreate swap chain if the previous present call failed
+     VkResult status = m_device->waitForSubmission(&m_presentStatus);
+ 
+-    if (status != VK_SUCCESS)
++    if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR)
+       RecreateSwapChain(m_vsync);
+   }
+ 
+@@ -941,6 +951,7 @@ namespace dxvk {
+     presenterDesc.numPresentModes = PickPresentModes(false, presenterDesc.presentModes);
+     presenterDesc.fullScreenExclusive = PickFullscreenMode();
+ 
++    m_presenter = nullptr; // Android allows one surface per window
+     m_presenter = new vk::Presenter(m_window,
+       m_device->adapter()->vki(),
+       m_device->vkd(),
+@@ -1170,7 +1181,8 @@ namespace dxvk {
+   uint32_t D3D9SwapChainEx::PickImageCount(
+           UINT                      Preferred) {
+     int32_t option = m_parent->GetOptions()->numBackBuffers;
+-    return option > 0 ? uint32_t(option) : uint32_t(Preferred);
++    // more images: the GPU never has to wait for the display to hand one back
++    return option > 0 ? uint32_t(option) : std::max<uint32_t>(Preferred, 4);
+   }
+ 
+ 
+diff --git a/src/dxso/dxso_analysis.cpp b/src/dxso/dxso_analysis.cpp
+index 553f84c..4ea8268 100644
+--- a/src/dxso/dxso_analysis.cpp
++++ b/src/dxso/dxso_analysis.cpp
+@@ -1,4 +1,5 @@
+ #include "dxso_analysis.h"
++#include "dxso_tables.h"
+ 
+ namespace dxvk {
+ 
+@@ -48,10 +49,81 @@ namespace dxvk {
+       m_analysis->usesDerivatives = true;
+ 
+     m_parentOpcode = ctx.instruction.opcode;
++
++    switch (opcode) {
++      case DxsoOpcode::If: case DxsoOpcode::Ifc: case DxsoOpcode::Else: case DxsoOpcode::EndIf:
++      case DxsoOpcode::Loop: case DxsoOpcode::EndLoop: case DxsoOpcode::Rep: case DxsoOpcode::EndRep:
++      case DxsoOpcode::Break: case DxsoOpcode::BreakC: case DxsoOpcode::BreakP:
++      case DxsoOpcode::Call: case DxsoOpcode::CallNz: case DxsoOpcode::Ret: case DxsoOpcode::Label:
++        m_flowControl = true;
++        return;
++      case DxsoOpcode::Nop: case DxsoOpcode::Dcl: case DxsoOpcode::Def: case DxsoOpcode::DefI: case DxsoOpcode::DefB:
++      case DxsoOpcode::Comment: case DxsoOpcode::Phase: case DxsoOpcode::End:
++        return;
++      default:
++        break;
++    }
++
++    PrecisionOp op = { ctx.instructionIdx, 0, 0, -1, false, false };
++    uint32_t len = DxsoGetDefaultOpcodeLength(opcode);
++    uint32_t srcs = len > 1 && len != InvalidOpcodeLength ? std::min<uint32_t>(len - 1, ctx.src.size()) : 0;
++
++    for (uint32_t i = 0; i < srcs; i++) {
++      if (ctx.src[i].id.type == DxsoRegisterType::Temp && ctx.src[i].id.num < 32)
++        op.srcTemps |= 1u << ctx.src[i].id.num;
++    }
++
++    bool tex = opcode == DxsoOpcode::Tex || opcode == DxsoOpcode::TexLdd || opcode == DxsoOpcode::TexLdl;
++
++    if (tex) {
++      op.coordTemps = op.srcTemps;
++      op.srcTemps = 0;
++    }
++
++    if (opcode == DxsoOpcode::DsX || opcode == DxsoOpcode::DsY)
++      op.coordTemps = op.srcTemps;
++
++    if (ctx.dst.id.type == DxsoRegisterType::Temp && ctx.dst.id.num < 32) {
++      if (opcode == DxsoOpcode::TexKill) {
++        op.coordTemps |= 1u << ctx.dst.id.num;
++      } else {
++        op.dstTemp = ctx.dst.id.num;
++        op.fullWrite = ctx.dst.mask.popCount() == 4 && !ctx.instruction.predicated;
++      }
++    }
++
++    op.depthOut = ctx.dst.id.type == DxsoRegisterType::DepthOut;
++    m_ops.push_back(op);
+   }
+ 
+   void DxsoAnalyzer::finalize(size_t tokenCount) {
+     m_analysis->bytecodeByteLength = tokenCount * sizeof(uint32_t);
++
++    // Walk backwards and follow everything that feeds a coordinate or depth value
++    uint32_t live = 0;
++
++    for (uint32_t pass = 0; pass < (m_flowControl ? 3u : 1u); pass++) {
++      for (size_t i = m_ops.size(); i > 0; i--) {
++        const auto& op = m_ops[i - 1];
++
++        if (op.dstTemp >= 0 && (live & (1u << op.dstTemp))) {
++          if (m_analysis->precise.size() <= op.idx)
++            m_analysis->precise.resize(op.idx + 1);
++
++          m_analysis->precise[op.idx] = true;
++
++          if (op.fullWrite && !m_flowControl)
++            live &= ~(1u << op.dstTemp);
++
++          live |= op.srcTemps;
++        }
++
++        if (op.depthOut)
++          live |= op.srcTemps;
++
++        live |= op.coordTemps;
++      }
++    }
+   }
+ 
+ }
+\ No newline at end of file
+diff --git a/src/dxso/dxso_analysis.h b/src/dxso/dxso_analysis.h
+index c1321e0..58b2814 100644
+--- a/src/dxso/dxso_analysis.h
++++ b/src/dxso/dxso_analysis.h
+@@ -12,6 +12,10 @@ namespace dxvk {
+     bool usesKill        = false;
+ 
+     std::vector<DxsoInstructionContext> coissues;
++
++    // Instructions whose result ends up in a texture coordinate or
++    // depth value and therefore has to keep full precision
++    std::vector<bool> precise;
+   };
+ 
+   class DxsoAnalyzer {
+@@ -36,6 +40,18 @@ namespace dxvk {
+ 
+     DxsoOpcode m_parentOpcode;
+ 
++    struct PrecisionOp {
++      uint32_t idx;
++      uint32_t srcTemps;
++      uint32_t coordTemps;
++      int32_t  dstTemp;
++      bool     fullWrite;
++      bool     depthOut;
++    };
++
++    std::vector<PrecisionOp> m_ops;
++    bool m_flowControl = false;
++
+   };
+ 
+ }
+\ No newline at end of file
+diff --git a/src/dxso/dxso_compiler.cpp b/src/dxso/dxso_compiler.cpp
+index f7bd312..efe0fb0 100644
+--- a/src/dxso/dxso_compiler.cpp
++++ b/src/dxso/dxso_compiler.cpp
+@@ -87,6 +87,35 @@ namespace dxvk {
+         processInstruction(coissue, coissue.instructionIdx);
+     }
+ 
++    // The game marks results that need little precision (_pp). Pass that on.
++    static const bool useRelaxed = std::getenv("XB_PP") != nullptr; // off: some plant shaders overflow 16-bit floats and vanish
++
++    const bool isTex = opcode == DxsoOpcode::Tex || opcode == DxsoOpcode::TexLdd || opcode == DxsoOpcode::TexLdl;
++
++    const bool relaxed = useRelaxed
++      && m_programInfo.type() == DxsoProgramTypes::PixelShader
++      && opcode != DxsoOpcode::Dcl && opcode != DxsoOpcode::Def && opcode != DxsoOpcode::Nop
++      && opcode != DxsoOpcode::TexKill
++      && ctx.dst.partialPrecision
++      && (ctx.dst.id.type == DxsoRegisterType::Temp || ctx.dst.id.type == DxsoRegisterType::ColorOut)
++      && !(ctx.instructionIdx < m_analysis->precise.size() && m_analysis->precise[ctx.instructionIdx]);
++
++    const size_t codeStart = m_module.getInsertionPtr();
++
++    m_quantize = relaxed && !isTex;
++    this->processOpcode(ctx);
++    m_quantize = false;
++
++    if (relaxed)
++      m_relaxedOps += m_module.relaxPrecision(codeStart, isTex) ? 1 : 0;
++    m_totalOps += 1;
++  }
++
++
++  void DxsoCompiler::processOpcode(
++    const DxsoInstructionContext& ctx) {
++    const DxsoOpcode opcode = ctx.instruction.opcode;
++
+     switch (opcode) {
+     case DxsoOpcode::Nop:
+       return;
+@@ -208,6 +237,9 @@ namespace dxvk {
+   }
+ 
+   void DxsoCompiler::finalize() {
++    if (std::getenv("XB_PPLOG") && m_programInfo.type() == DxsoProgramTypes::PixelShader)
++      fprintf(stderr, "PSPREC %u of %u\n", m_relaxedOps, m_totalOps);
++
+     if (m_programInfo.type() == DxsoProgramTypes::VertexShader)
+       this->emitVsFinalize();
+     else
+@@ -413,7 +445,7 @@ namespace dxvk {
+ 
+ 
+   void DxsoCompiler::emitVsInit() {
+-    m_module.enableCapability(spv::CapabilityClipDistance);
++    if (g_xbClipDistance) m_module.enableCapability(spv::CapabilityClipDistance);
+ 
+     // Only VS needs this, because PS has
+     // non-indexable specialized output regs
+@@ -3725,7 +3757,7 @@ void DxsoCompiler::emitControlFlowGenericLoop(
+       m_vs.functionId, 0, nullptr);
+     this->emitLinkerOutputSetup();
+ 
+-    this->emitVsClipping();
++    if (g_xbClipDistance) this->emitVsClipping();
+ 
+     this->emitFunctionEnd();
+   }
+diff --git a/src/dxso/dxso_compiler.h b/src/dxso/dxso_compiler.h
+index a825710..7f9fdcd 100644
+--- a/src/dxso/dxso_compiler.h
++++ b/src/dxso/dxso_compiler.h
+@@ -479,6 +479,13 @@ namespace dxvk {
+     DxsoRegisterValue emitValueLoad(
+             DxsoRegisterPointer ptr);
+ 
++    bool     m_quantize = false;
++    uint32_t m_relaxedOps = 0;
++    uint32_t m_totalOps = 0;
++
++    void processOpcode(
++      const DxsoInstructionContext& ctx);
++
+     void emitDstStore(
+             DxsoRegisterPointer     ptr,
+             DxsoRegisterValue       value,
+@@ -517,6 +524,12 @@ namespace dxvk {
+         }
+       }
+ 
++      // Test aid: show on any GPU what 16-bit arithmetic would look like
++      static const bool simulate = std::getenv("XB_FP16SIM") != nullptr;
++
++      if (simulate && m_quantize && value.type.ctype == DxsoScalarType::Float32)
++        value.id = m_module.opQuantizeToF16(getVectorTypeId(value.type), value.id);
++
+       this->emitValueStore(ptr, value, writeMask, predicate);
+     }
+ 
+diff --git a/src/dxvk/dxvk_adapter.cpp b/src/dxvk/dxvk_adapter.cpp
+index 9db50ae..bd29c92 100644
+--- a/src/dxvk/dxvk_adapter.cpp
++++ b/src/dxvk/dxvk_adapter.cpp
+@@ -263,7 +263,7 @@ namespace dxvk {
+           DxvkDeviceFeatures  enabledFeatures) {
+     DxvkDeviceExtensions devExtensions;
+ 
+-    std::array<DxvkExt*, 28> devExtensionList = {{
++    std::array<DxvkExt*, 29> devExtensionList = {{
+       &devExtensions.amdMemoryOverallocationBehaviour,
+       &devExtensions.amdShaderFragmentMask,
+       &devExtensions.ext4444Formats,
+@@ -281,6 +281,7 @@ namespace dxvk {
+       &devExtensions.extShaderViewportIndexLayer,
+       &devExtensions.extTransformFeedback,
+       &devExtensions.extVertexAttributeDivisor,
++      &devExtensions.extAstcDecodeMode,
+       &devExtensions.khrBufferDeviceAddress,
+       &devExtensions.khrCreateRenderPass2,
+       &devExtensions.khrDepthStencilResolve,
+@@ -318,6 +319,8 @@ namespace dxvk {
+           extensionsEnabled))
+       throw DxvkError("DxvkAdapter: Failed to create device");
+     
++    g_xbAstcDecode = bool(devExtensions.extAstcDecodeMode);
++
+     // Enable additional extensions if necessary
+     extensionsEnabled.merge(m_extraExtensions);
+     DxvkNameList extensionNameList = extensionsEnabled.toNameList();
+diff --git a/src/dxvk/dxvk_cmdlist.cpp b/src/dxvk/dxvk_cmdlist.cpp
+index edda53d..eba3726 100644
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -68,6 +68,9 @@ namespace dxvk {
+   
+   
+   DxvkCommandList::~DxvkCommandList() {
++    if (m_timePool)
++      m_vkd->vkDestroyQueryPool(m_vkd->device(), m_timePool, nullptr);
++
+     this->reset();
+ 
+     m_vkd->vkDestroySemaphore(m_vkd->device(), m_sdmaSemaphore, nullptr);
+@@ -154,6 +157,19 @@ namespace dxvk {
+     if (m_vkd->vkResetFences(m_vkd->device(), 1, &m_fence) != VK_SUCCESS)
+       Logger::err("DxvkCommandList: Failed to reset fence");
+     
++    if (DxvkGpuTimes::enabled() && !m_timePool) {
++      VkQueryPoolCreateInfo q = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
++      q.queryType = VK_QUERY_TYPE_TIMESTAMP;
++      q.queryCount = TimeQueries;
++      m_vkd->vkCreateQueryPool(m_vkd->device(), &q, nullptr, &m_timePool);
++    }
++
++    if (m_timePool)
++      m_vkd->vkResetQueryPoolEXT(m_vkd->device(), m_timePool, 0, TimeQueries);
++
++    if (m_timePool)
++      timeMark(true);
++
+     // Unconditionally mark the exec buffer as used. There
+     // is virtually no use case where this isn't correct.
+     m_cmdBuffersUsed = DxvkCmdBuffer::ExecBuffer;
+@@ -161,6 +177,9 @@ namespace dxvk {
+   
+   
+   void DxvkCommandList::endRecording() {
++    if (m_timePool)
++      timeMark(true);
++
+     if (m_vkd->vkEndCommandBuffer(m_execBuffer) != VK_SUCCESS
+      || m_vkd->vkEndCommandBuffer(m_initBuffer) != VK_SUCCESS
+      || m_vkd->vkEndCommandBuffer(m_sdmaBuffer) != VK_SUCCESS)
+@@ -168,7 +187,53 @@ namespace dxvk {
+   }
+   
+   
++  void DxvkCommandList::timeMark(bool begin) {
++    if (m_timeCount + 4 > TimeQueries)
++      return;
++
++    m_vkd->vkCmdWriteTimestamp(m_execBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_timePool, m_timeCount++);
++
++    // what the time since the previous mark was spent on
++    m_timeNames.push_back(begin ? std::string("Copies") : m_timeName);
++  }
++
++
++  void DxvkCommandList::timeCollect() {
++    static uint64_t last = 0; // lists complete in order
++
++    if (m_timeCount >= 2) {
++      std::array<uint64_t, TimeQueries> t;
++
++      if (m_vkd->vkGetQueryPoolResults(m_vkd->device(), m_timePool, 0, m_timeCount,
++          m_timeCount * sizeof(uint64_t), t.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
++        double ms = m_device->properties().core.properties.limits.timestampPeriod * 1e-6;
++        auto& g = DxvkGpuTimes::get();
++
++        if (last && t[0] > last)
++          g.add(m_timePresent ? "Idle (screen)" : "Idle (no work)", double(t[0] - last) * ms);
++
++        for (uint32_t i = 1; i < m_timeCount; i++) {
++          if (t[i] > t[i - 1])
++            g.add(m_timeNames[i], double(t[i] - t[i - 1]) * ms);
++        }
++
++        last = std::max(last, t[m_timeCount - 1]);
++      }
++    }
++
++    if (m_timePresent)
++      DxvkGpuTimes::get().frame();
++
++    m_timeCount = 0;
++    m_timePresent = false;
++    m_timeNames.clear();
++  }
++
++
+   void DxvkCommandList::reset() {
++    if (m_timePool)
++      timeCollect();
++
+     // Signal resources and events to
+     // avoid stalling main thread
+     m_signalTracker.reset();
+diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
+index 5dda8db..a8f330d 100644
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -2,6 +2,7 @@
+ 
+ #include <limits>
+ 
++#include "dxvk_gputime.h"
+ #include "dxvk_bind_mask.h"
+ #include "dxvk_buffer.h"
+ #include "dxvk_descriptor.h"
+@@ -263,6 +264,7 @@ namespace dxvk {
+     void cmdBeginRenderPass(
+       const VkRenderPassBeginInfo*  pRenderPassBegin,
+             VkSubpassContents       contents) {
++      if (m_timePool) timeMark(true);
+       m_vkd->vkCmdBeginRenderPass(m_execBuffer,
+         pRenderPassBegin, contents);
+     }
+@@ -584,6 +586,7 @@ namespace dxvk {
+     
+     void cmdEndRenderPass() {
+       m_vkd->vkCmdEndRenderPass(m_execBuffer);
++      if (m_timePool) timeMark(false);
+     }
+     
+     
+@@ -765,6 +768,14 @@ namespace dxvk {
+         pipelineStage, queryPool, query);
+     }
+     
++    void timeName(const std::string& name, bool present) {
++      m_timeName = name;
++      m_timePresent |= present;
++    }
++
++    void timeMark(bool begin);
++    void timeCollect();
++
+     void cmdBeginDebugUtilsLabel(VkDebugUtilsLabelEXT *pLabelInfo);
+ 
+     void cmdEndDebugUtilsLabel();
+@@ -772,6 +783,14 @@ namespace dxvk {
+     void cmdInsertDebugUtilsLabel(VkDebugUtilsLabelEXT *pLabelInfo);
+ 
+   private:
++
++    static constexpr uint32_t TimeQueries = 256;
++    VkQueryPool              m_timePool = VK_NULL_HANDLE;
++    uint32_t                 m_timeCount = 0;
++    bool                     m_timePresent = false;
++    std::string              m_timeName;
++    std::vector<std::string> m_timeNames;
++
+     
+     DxvkDevice*         m_device;
+     Rc<vk::DeviceFn>    m_vkd;
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index a1c67a9..ef6f898 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -1,3 +1,7 @@
++#ifndef __ANDROID__
++#include <execinfo.h>
++#endif
++#include <dlfcn.h>
+ #include <cstring>
+ #include <vector>
+ #include <utility>
+@@ -3971,6 +3975,9 @@ namespace dxvk {
+   
+   
+   void DxvkContext::spillRenderPass(bool suspend) {
++#ifndef __ANDROID__
++    static const bool xbp = getenv("XB_PASS") != nullptr; if (xbp && m_flags.test(DxvkContextFlag::GpRenderPassBound)) { void* q[4]; int n = backtrace(q, 4); for (int i = 1; i < n; i++) { Dl_info di; if (dladdr(q[i], &di)) fprintf(stderr, "SPILL%d %zx\n", i, (size_t)q[i] - (size_t)di.dli_fbase); } }
++#endif
+     if (m_flags.test(DxvkContextFlag::GpRenderPassBound)) {
+       m_flags.clr(DxvkContextFlag::GpRenderPassBound);
+ 
+@@ -4009,6 +4016,9 @@ namespace dxvk {
+           uint32_t              clearValueCount,
+     const VkClearValue*         clearValues) {
+     const DxvkFramebufferSize fbSize = framebuffer->size();
++#ifndef __ANDROID__
++    static const bool xbp = getenv("XB_PASS") != nullptr; if (xbp) { char b[400]; int n = snprintf(b, 400, "PASS %ux%u", fbSize.width, fbSize.height); for (uint32_t i = 0; i < framebuffer->numAttachments() && n < 340; i++) { auto& a = framebuffer->getAttachment(i); auto& inf = a.view->imageInfo(); int ai = framebuffer->getColorAttachmentIndex(i); auto lo = ai >= 0 ? ops.colorOps[ai].loadOp : ops.depthOps.loadOpD; n += snprintf(b+n, 400-n, " | img %p fmt %d s%d %s use %x", (void*)a.view->image().ptr(), inf.format, inf.sampleCount, lo == 0 ? "LOAD" : lo == 1 ? "clear" : "dontcare", inf.usage); } fprintf(stderr, "%s\n", b); }
++#endif
+     
+     VkRect2D renderArea;
+     renderArea.offset = VkOffset2D { 0, 0 };
+@@ -4023,6 +4033,35 @@ namespace dxvk {
+     info.clearValueCount      = clearValueCount;
+     info.pClearValues         = clearValues;
+     
++    if (DxvkGpuTimes::enabled()) {
++      uint32_t samples = 1, usage = 0;
++      bool color = false, depth = false, clearColor = false, clearDepth = ops.depthOps.loadOpD == VK_ATTACHMENT_LOAD_OP_CLEAR;
++
++      for (uint32_t i = 0; i < framebuffer->numAttachments(); i++) {
++        const auto& view = framebuffer->getAttachment(i).view;
++        int32_t index = framebuffer->getColorAttachmentIndex(i);
++        samples = view->imageInfo().sampleCount;
++        if (index >= 0) { color = true; usage = view->imageInfo().usage; clearColor |= ops.colorOps[index].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR; }
++        else depth = true;
++      }
++
++      bool present = color && !depth && !(usage & VK_IMAGE_USAGE_SAMPLED_BIT);
++      static uint32_t mainWidth = 0;
++      std::string name;
++
++      if (present) { name = "To screen"; mainWidth = 0; }
++      else if (depth && clearDepth && fbSize.width >= 2 * fbSize.height && fbSize.width == 2048) name = "Shadow map";
++      else if (depth && clearDepth) name = "Scene";
++      else if (depth) name = "Effects";
++      else if (fbSize.width <= 256) name = "Glow";
++      else if (fbSize.width <= 512) name = "Small view";
++      else name = "Final+menu";
++
++      name += str::format(" ", fbSize.width, "x", fbSize.height);
++      if (samples > 1) name += str::format(" ", samples, "xAA");
++      m_cmd->timeName(name, present);
++    }
++
+     m_cmd->cmdBeginRenderPass(&info,
+       VK_SUBPASS_CONTENTS_INLINE);
+     
+diff --git a/src/dxvk/dxvk_extensions.h b/src/dxvk/dxvk_extensions.h
+index 33c72a4..def5de7 100644
+--- a/src/dxvk/dxvk_extensions.h
++++ b/src/dxvk/dxvk_extensions.h
+@@ -292,6 +292,7 @@ namespace dxvk {
+     DxvkExt extShaderStencilExport            = { VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME,              DxvkExtMode::Optional };
+     DxvkExt extShaderViewportIndexLayer       = { VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME,        DxvkExtMode::Optional };
+     DxvkExt extTransformFeedback              = { VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,                 DxvkExtMode::Optional };
++    DxvkExt extAstcDecodeMode                 = { "VK_EXT_astc_decode_mode",                                DxvkExtMode::Optional };
+     DxvkExt extVertexAttributeDivisor         = { VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,           DxvkExtMode::Optional };
+     DxvkExt khrBufferDeviceAddress            = { VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,              DxvkExtMode::Disabled };
+     DxvkExt khrCreateRenderPass2              = { VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,                DxvkExtMode::Optional };
+diff --git a/src/dxvk/dxvk_format.cpp b/src/dxvk/dxvk_format.cpp
+index acda79c..52166d2 100644
+--- a/src/dxvk/dxvk_format.cpp
++++ b/src/dxvk/dxvk_format.cpp
+@@ -568,6 +568,10 @@ namespace dxvk {
+   
+   
+   const DxvkFormatInfo* imageFormatInfo(VkFormat format) {
++    // Same block layout as BC3
++    if (format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK) format = VK_FORMAT_BC3_UNORM_BLOCK;
++    if (format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK)  format = VK_FORMAT_BC3_SRGB_BLOCK;
++
+     uint32_t indexOffset = 0;
+     
+     for (const auto& group : g_formatGroups) {
+diff --git a/src/dxvk/dxvk_framebuffer.cpp b/src/dxvk/dxvk_framebuffer.cpp
+index 2184f3f..5108ead 100644
+--- a/src/dxvk/dxvk_framebuffer.cpp
++++ b/src/dxvk/dxvk_framebuffer.cpp
+@@ -72,6 +72,14 @@ namespace dxvk {
+   
+   
+   bool DxvkFramebuffer::isFullSize(const Rc<DxvkImageView>& view) const {
++    // A depth buffer larger than the colour targets: the excess area cannot be
++    // rendered to through this framebuffer, so clears can still use the render pass.
++    if ((view->info().aspect & VK_IMAGE_ASPECT_DEPTH_BIT)
++     && m_renderSize.width  <= view->mipLevelExtent(0).width
++     && m_renderSize.height <= view->mipLevelExtent(0).height
++     && m_renderSize.layers == view->info().numLayers)
++      return true;
++
+     return m_renderSize.width  == view->mipLevelExtent(0).width
+         && m_renderSize.height == view->mipLevelExtent(0).height
+         && m_renderSize.layers == view->info().numLayers;
+diff --git a/src/dxvk/dxvk_gputime.h b/src/dxvk/dxvk_gputime.h
+new file mode 100644
+index 0000000..1b1be8b
+--- /dev/null
++++ b/src/dxvk/dxvk_gputime.h
+@@ -0,0 +1,75 @@
++#pragma once
++
++// Measures how long the GPU spends on each kind of render pass (XB_GPUTIME=1)
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace dxvk {
++
++  struct DxvkGpuTimes {
++    struct Line { std::string name; double ms; double count; };
++
++    static bool enabled() {
++      static const bool e = std::getenv("XB_GPUTIME") != nullptr;
++      return e;
++    }
++
++    static DxvkGpuTimes& get() {
++      static DxvkGpuTimes s;
++      return s;
++    }
++
++    void add(const std::string& name, double ms) {
++      std::lock_guard<std::mutex> lock(m_mutex);
++      auto& e = m_sum[name];
++      e.first += ms;
++      e.second += 1;
++    }
++
++    void frame() {
++      std::lock_guard<std::mutex> lock(m_mutex);
++
++      if (++m_frames < 60)
++        return;
++
++      m_lines.clear();
++      m_total = 0.0;
++
++      for (const auto& p : m_sum) {
++        m_lines.push_back({ p.first, p.second.first / m_frames, double(p.second.second) / m_frames });
++        m_total += p.second.first / m_frames;
++      }
++
++      std::sort(m_lines.begin(), m_lines.end(), [] (const Line& a, const Line& b) { return a.ms > b.ms; });
++      m_sum.clear();
++      m_frames = 0;
++
++      if (++m_reports % 8 == 1) {
++        std::string s;
++        for (const auto& l : m_lines) { char b[160]; snprintf(b, 160, "  %s %.2fms x%.1f;", l.name.c_str(), l.ms, l.count); s += b; }
++        fprintf(stderr, "GPUTIME total %.2fms:%s\n", m_total, s.c_str());
++      }
++    }
++
++    double lines(std::vector<Line>& out) {
++      std::lock_guard<std::mutex> lock(m_mutex);
++      out = m_lines;
++      return m_total;
++    }
++
++  private:
++    std::mutex m_mutex;
++    std::map<std::string, std::pair<double, uint32_t>> m_sum;
++    std::vector<Line> m_lines;
++    double   m_total = 0.0;
++    uint32_t m_frames = 0;
++    uint32_t m_reports = 0;
++  };
++
++}
+diff --git a/src/dxvk/dxvk_graphics.cpp b/src/dxvk/dxvk_graphics.cpp
+index 96bdb05..aa5095b 100644
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -333,6 +333,8 @@ namespace dxvk {
+     else
+       rsInfo.depthClampEnable = !state.rs.depthClipEnable();
+ 
++    if (!g_xbDepthClamp) rsInfo.depthClampEnable = VK_FALSE;
++
+     uint32_t sampleMask = state.ms.sampleMask();
+ 
+     VkPipelineMultisampleStateCreateInfo msInfo;
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index f849a72..3fe3777 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -209,6 +209,14 @@ namespace dxvk {
+     viewInfo.components       = m_info.swizzle;
+     viewInfo.subresourceRange = subresourceRange;
+ 
++    // Without this, ASTC is unpacked to 16-bit floats, which halves the filtering speed
++    VkImageViewASTCDecodeModeEXT decodeMode = { VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT };
++
++    if (g_xbAstcDecode && m_info.format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK) {
++      decodeMode.decodeMode = VK_FORMAT_R8G8B8A8_UNORM;
++      viewUsage.pNext = &decodeMode;
++    }
++
+     if (m_info.usage == VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
+       viewInfo.components = {
+         VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+diff --git a/src/dxvk/dxvk_meta_blit.cpp b/src/dxvk/dxvk_meta_blit.cpp
+index 7956b2e..452b56d 100644
+--- a/src/dxvk/dxvk_meta_blit.cpp
++++ b/src/dxvk/dxvk_meta_blit.cpp
+@@ -522,7 +522,7 @@ namespace dxvk {
+     rsState.sType               = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+     rsState.pNext               = nullptr;
+     rsState.flags               = 0;
+-    rsState.depthClampEnable    = VK_TRUE;
++    rsState.depthClampEnable    = g_xbDepthClamp;
+     rsState.rasterizerDiscardEnable = VK_FALSE;
+     rsState.polygonMode         = VK_POLYGON_MODE_FILL;
+     rsState.cullMode            = VK_CULL_MODE_NONE;
+diff --git a/src/dxvk/dxvk_meta_copy.cpp b/src/dxvk/dxvk_meta_copy.cpp
+index ed79bb4..e77242f 100644
+--- a/src/dxvk/dxvk_meta_copy.cpp
++++ b/src/dxvk/dxvk_meta_copy.cpp
+@@ -595,7 +595,7 @@ namespace dxvk {
+     rsState.sType               = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+     rsState.pNext               = nullptr;
+     rsState.flags               = 0;
+-    rsState.depthClampEnable    = VK_TRUE;
++    rsState.depthClampEnable    = g_xbDepthClamp;
+     rsState.rasterizerDiscardEnable = VK_FALSE;
+     rsState.polygonMode         = VK_POLYGON_MODE_FILL;
+     rsState.cullMode            = VK_CULL_MODE_NONE;
+diff --git a/src/dxvk/hud/dxvk_hud.cpp b/src/dxvk/hud/dxvk_hud.cpp
+index c4c3b54..79edd45 100644
+--- a/src/dxvk/hud/dxvk_hud.cpp
++++ b/src/dxvk/hud/dxvk_hud.cpp
+@@ -44,6 +44,8 @@ namespace dxvk::hud {
+     addItem<HudPipelineStatsItem>("pipelines", -1, device);
+     addItem<HudMemoryStatsItem>("memory", -1, device);
+     addItem<HudGpuLoadItem>("gpuload", -1, device);
++    addItem<HudCpuLoadItem>("cpuload", -1);
++    addItem<HudGpuTimeItem>("gputimes", -1);
+     addItem<HudCompilerActivityItem>("compiler", -1, device);
+   }
+   
+diff --git a/src/dxvk/hud/dxvk_hud_item.cpp b/src/dxvk/hud/dxvk_hud_item.cpp
+index ec3de38..3cea769 100644
+--- a/src/dxvk/hud/dxvk_hud_item.cpp
++++ b/src/dxvk/hud/dxvk_hud_item.cpp
+@@ -1,8 +1,18 @@
++#include <time.h>
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include "../dxvk_gputime.h"
++#include <unistd.h>
+ #include "dxvk_hud_item.h"
+ 
+ #include <iomanip>
+ #include <version.h>
+ 
++// clock of the game's main thread, set by the port
++extern "C" __attribute__((visibility("default"))) clockid_t g_xbMainClock;
++clockid_t g_xbMainClock = 0;
++
+ namespace dxvk::hud {
+ 
+   HudItem::~HudItem() {
+@@ -67,7 +77,7 @@ namespace dxvk::hud {
+ 
+ 
+   void HudItemSet::render(HudRenderer& renderer) {
+-    HudPos position = { 8.0f, 8.0f };
++    HudPos position = { getOption<float>("posx", 8.0f), 8.0f };
+ 
+     for (const auto& item : m_items)
+       position = item->render(renderer, position);
+@@ -562,6 +572,68 @@ namespace dxvk::hud {
+   }
+ 
+ 
++  static uint64_t cpuClockUs(clockid_t id) {
++    struct timespec t;
++    if (clock_gettime(id, &t)) return 0;
++    return uint64_t(t.tv_sec) * 1000000u + t.tv_nsec / 1000u;
++  }
++
++
++  void HudCpuLoadItem::update(dxvk::high_resolution_clock::time_point time) {
++    uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(time - m_lastUpdate).count();
++
++    if (us >= UpdateInterval) {
++      uint64_t all = cpuClockUs(CLOCK_PROCESS_CPUTIME_ID);
++      uint64_t main = g_xbMainClock ? cpuClockUs(g_xbMainClock) : 0;
++      uint64_t cores = std::max(1l, sysconf(_SC_NPROCESSORS_CONF));
++
++      if (m_prevAll) {
++        m_all = str::format((100 * (all - m_prevAll) / us + cores / 2) / cores, "%");
++        m_main = str::format(std::min<uint64_t>(100, 100 * (main - m_prevMain) / us), "%");
++      }
++
++      m_prevAll = all;
++      m_prevMain = main;
++      m_lastUpdate = time;
++    }
++  }
++
++
++  HudPos HudCpuLoadItem::render(
++          HudRenderer&      renderer,
++          HudPos            position) {
++    position.y += 16.0f;
++    renderer.drawText(16.0f, { position.x, position.y }, { 0.25f, 0.5f, 1.0f, 1.0f }, "CPU:");
++    renderer.drawText(16.0f, { position.x + 60.0f, position.y }, { 1.0f, 1.0f, 1.0f, 1.0f }, m_all);
++    renderer.drawText(16.0f, { position.x + 130.0f, position.y }, { 0.25f, 0.5f, 1.0f, 1.0f }, "Game thread:");
++    renderer.drawText(16.0f, { position.x + 272.0f, position.y }, { 1.0f, 1.0f, 1.0f, 1.0f }, m_main);
++    position.y += 8.0f;
++    return position;
++  }
++
++
++  HudPos HudGpuTimeItem::render(
++          HudRenderer&      renderer,
++          HudPos            position) {
++    std::vector<DxvkGpuTimes::Line> lines;
++    double total = DxvkGpuTimes::get().lines(lines);
++    char b[160];
++
++    position.y += 16.0f;
++    snprintf(b, 160, "GPU work per frame: %.1f ms", total);
++    renderer.drawText(16.0f, { position.x, position.y }, { 1.0f, 0.85f, 0.25f, 1.0f }, b);
++
++    for (size_t i = 0; i < lines.size() && i < 11; i++) {
++      position.y += 16.0f;
++      snprintf(b, 160, "%5.1f  %s", lines[i].ms, lines[i].name.c_str());
++      renderer.drawText(14.0f, { position.x, position.y }, { 1.0f, 1.0f, 1.0f, 1.0f }, b);
++    }
++
++    position.y += 8.0f;
++    return position;
++  }
++
++
+   HudCompilerActivityItem::HudCompilerActivityItem(const Rc<DxvkDevice>& device)
+   : m_device(device) {
+ 
+diff --git a/src/dxvk/hud/dxvk_hud_item.h b/src/dxvk/hud/dxvk_hud_item.h
+index 84fe5cc..7d9c15f 100644
+--- a/src/dxvk/hud/dxvk_hud_item.h
++++ b/src/dxvk/hud/dxvk_hud_item.h
+@@ -386,6 +386,30 @@ namespace dxvk::hud {
+   };
+ 
+ 
++  /**
++   * \brief HUD item to display GPU time per kind of render pass
++   */
++  class HudGpuTimeItem : public HudItem {
++  public:
++    HudPos render(HudRenderer& renderer, HudPos position);
++  };
++
++
++  /**
++   * \brief HUD item to display CPU load of this process and of the game's main thread
++   */
++  class HudCpuLoadItem : public HudItem {
++    constexpr static int64_t UpdateInterval = 500'000;
++  public:
++    void update(dxvk::high_resolution_clock::time_point time);
++    HudPos render(HudRenderer& renderer, HudPos position);
++  private:
++    uint64_t m_prevAll = 0, m_prevMain = 0;
++    std::string m_all, m_main;
++    dxvk::high_resolution_clock::time_point m_lastUpdate = dxvk::high_resolution_clock::now();
++  };
++
++
+   /**
+    * \brief HUD item to display pipeline compiler activity
+    */
+diff --git a/src/spirv/spirv_module.cpp b/src/spirv/spirv_module.cpp
+index 7811bae..ba1fd31 100644
+--- a/src/spirv/spirv_module.cpp
++++ b/src/spirv/spirv_module.cpp
+@@ -33,6 +33,63 @@ namespace dxvk {
+   }
+   
+   
++  uint32_t SpirvModule::opQuantizeToF16(uint32_t resultType, uint32_t operand) {
++    uint32_t resultId = this->allocateId();
++
++    m_code.putIns (spv::OpQuantizeToF16, 4);
++    m_code.putWord(resultType);
++    m_code.putWord(resultId);
++    m_code.putWord(operand);
++    return resultId;
++  }
++
++
++  uint32_t SpirvModule::relaxPrecision(size_t start, bool samplesOnly) {
++    uint32_t f1 = defFloatType(32);
++    uint32_t types[4] = { f1, defVectorType(f1, 2), defVectorType(f1, 3), defVectorType(f1, 4) };
++    std::vector<uint32_t> ids;
++
++    for (size_t i = start; i < m_code.dwords(); ) {
++      uint32_t word = m_code.data()[i];
++      uint32_t len = word >> 16;
++      bool hit = false;
++
++      switch (spv::Op(word & 0xffff)) {
++        case spv::OpImageSampleImplicitLod:
++        case spv::OpImageSampleExplicitLod:
++        case spv::OpImageSampleProjImplicitLod:
++        case spv::OpImageSampleProjExplicitLod:
++          hit = true;
++          break;
++        case spv::OpFAdd: case spv::OpFSub: case spv::OpFMul: case spv::OpFDiv: case spv::OpFNegate:
++        case spv::OpDot: case spv::OpVectorTimesScalar: case spv::OpExtInst: case spv::OpSelect:
++        case spv::OpVectorShuffle: case spv::OpCompositeConstruct: case spv::OpCompositeExtract: case spv::OpCompositeInsert:
++          hit = !samplesOnly;
++          break;
++        default:
++          break;
++      }
++
++      if (hit) {
++        uint32_t type = m_code.data()[i + 1];
++
++        if (type == types[0] || type == types[1] || type == types[2] || type == types[3])
++          ids.push_back(m_code.data()[i + 2]);
++      }
++
++      if (!len)
++        break;
++
++      i += len;
++    }
++
++    for (uint32_t id : ids)
++      decorate(id, spv::DecorationRelaxedPrecision);
++
++    return ids.size();
++  }
++
++
+   uint32_t SpirvModule::allocateId() {
+     return m_id++;
+   }
+diff --git a/src/spirv/spirv_module.h b/src/spirv/spirv_module.h
+index 7ce5b8f..e6c5f8e 100644
+--- a/src/spirv/spirv_module.h
++++ b/src/spirv/spirv_module.h
+@@ -64,6 +64,17 @@ namespace dxvk {
+     }
+     
+     uint32_t allocateId();
++
++    /**
++     * \brief Marks float results as low precision
++     *
++     * Mobile GPUs can then evaluate them with 16-bit arithmetic.
++     * \param [in] start Code position of the first instruction
++     * \param [in] samplesOnly Only mark texture sample results
++     */
++    uint32_t relaxPrecision(size_t start, bool samplesOnly);
++
++    uint32_t opQuantizeToF16(uint32_t resultType, uint32_t operand);
+     
+     bool hasCapability(
+             spv::Capability         capability);
+diff --git a/src/util/sync/sync_spinlock.h b/src/util/sync/sync_spinlock.h
+index 2715792..7f45d77 100644
+--- a/src/util/sync/sync_spinlock.h
++++ b/src/util/sync/sync_spinlock.h
+@@ -21,7 +21,13 @@ namespace dxvk::sync {
+   void spin(uint32_t spinCount, const Fn& fn) {
+     while (unlikely(!fn())) {
+       for (uint32_t i = 1; i < spinCount; i++) {
++        
++#if defined(__aarch64__)
++        asm volatile("yield");
++#else
+         _mm_pause();
++#endif
++
+         if (fn())
+           return;
+       }
+diff --git a/src/util/util_bit.h b/src/util/util_bit.h
+index 3c65c70..614f91d 100644
+--- a/src/util/util_bit.h
++++ b/src/util/util_bit.h
+@@ -5,7 +5,9 @@
+ #pragma push_macro("_WIN32")
+ #undef _WIN32
+ #endif
++#if defined(__x86_64__) || defined(__i386__)
+ #include <x86intrin.h>
++#endif
+ #if defined(__WINE__) && defined(__clang__)
+ #pragma pop_macro("_WIN32")
+ #endif
+@@ -53,6 +55,8 @@ namespace dxvk::bit {
+   inline uint32_t tzcnt(uint32_t n) {
+     #if defined(_MSC_VER) && !defined(__clang__)
+     return _tzcnt_u32(n);
++    #elif defined(__aarch64__)
++    return n ? __builtin_ctz(n) : 32;
+     #elif defined(__BMI__)
+     return __tzcnt_u32(n);
+     #elif defined(__GNUC__) || defined(__clang__)
+@@ -144,7 +148,7 @@ namespace dxvk::bit {
+   template<typename T>
+   bool bcmpeq(const T* a, const T* b) {
+     static_assert(alignof(T) >= 16);
+-    #if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
++    #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
+     auto ai = reinterpret_cast<const __m128i*>(a);
+     auto bi = reinterpret_cast<const __m128i*>(b);
+ 
+diff --git a/src/util/util_math.h b/src/util/util_math.h
+index fdb3762..d9f3f40 100644
+--- a/src/util/util_math.h
++++ b/src/util/util_math.h
+@@ -2,6 +2,10 @@
+ 
+ #include <cmath>
+ 
++#include <cstdint>
++extern uint32_t g_xbClipDistance, g_xbDepthClamp, g_xbAstcDecode;
++extern "C" uint32_t g_xbASTC;
++extern "C" uint32_t g_xbBC;
+ namespace dxvk {
+   
+   constexpr size_t CACHE_LINE_SIZE = 64;
+diff --git a/src/util/util_matrix.cpp b/src/util/util_matrix.cpp
+index 2c5e931..9f24869 100644
+--- a/src/util/util_matrix.cpp
++++ b/src/util/util_matrix.cpp
+@@ -229,4 +229,7 @@ namespace dxvk {
+     return os;
+   }
+ 
+-}
+\ No newline at end of file
++}
++uint32_t g_xbClipDistance = 1, g_xbDepthClamp = 1, g_xbAstcDecode = 0;
++extern "C" { __attribute__((visibility("default"))) uint32_t g_xbASTC = 0; }
++extern "C" { __attribute__((visibility("default"))) uint32_t g_xbBC = 1; }
+diff --git a/src/util/util_vector.h b/src/util/util_vector.h
+index 77cdf29..482a3d6 100644
+--- a/src/util/util_vector.h
++++ b/src/util/util_vector.h
+@@ -151,11 +151,16 @@ namespace dxvk {
+ 
+   inline Vector4 replaceNaN(Vector4 a) {
+     Vector4 result;
++#if defined(__aarch64__)
++    for (int i = 0; i < 4; i++) { uint32_t u; std::memcpy(&u, &a.data[i], 4); result.data[i] = (u & 0x7fffffffu) > 0x7f800000u ? 0.0f : a.data[i]; }
++    return result;
++#else
+     __m128 value = _mm_load_ps(a.data);
+     __m128 mask  = _mm_cmpeq_ps(value, value);
+            value = _mm_and_ps(value, mask);
+     _mm_store_ps(result.data, value);
+     return result;
++#endif
+   }
+ 
+ }
+diff --git a/src/vulkan/vulkan_presenter.cpp b/src/vulkan/vulkan_presenter.cpp
+index 0181100..bae6a30 100644
+--- a/src/vulkan/vulkan_presenter.cpp
++++ b/src/vulkan/vulkan_presenter.cpp
+@@ -168,7 +168,7 @@ namespace dxvk::vk {
+     swapInfo.queueFamilyIndexCount  = 0;
+     swapInfo.pQueueFamilyIndices    = nullptr;
+     swapInfo.preTransform           = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+-    swapInfo.compositeAlpha         = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++    swapInfo.compositeAlpha         = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+     swapInfo.presentMode            = m_info.presentMode;
+     swapInfo.clipped                = VK_TRUE;
+     swapInfo.oldSwapchain           = VK_NULL_HANDLE;

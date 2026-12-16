@@ -1,0 +1,25 @@
+# never commit game files or anything made from them
+game/
+gen/
+genr/
+run/
+refs/
+build/
+third/
+android-ndk-*/
+*.exe
+*.dll
+*.ogg
+*.mp4
+*.apk
+*.ppm
+*.pkl
+launcher.bin
+settings.blk
+*.dxvk-cache
+# signing keys
+*.pem
+*.der
+*.jks
+*.keystore
+__pycache__/
