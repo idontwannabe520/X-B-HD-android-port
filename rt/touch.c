@@ -9,17 +9,17 @@ static struct{float x,y,r;int ic,right;u16 bit;}B[]={
  {.60f,.88f,.055f,8,0,0x40},{.60f,.88f,.055f,9,1,0x80},{-.09f,.07f,.05f,11,2,0x20},{.09f,.07f,.05f,10,2,0x10},
  {.14f,.27f,.048f,14,0,1},{.14f,.43f,.048f,15,0,2},{.06f,.35f,.048f,16,0,4},{.22f,.35f,.048f,17,0,8}};
 #define NB 16
-static float SX=.33f,SY=.70f,SR=.17f,DB[NB+1][3];static int dbset;struct Cfg g_cfg={720,1,0,1,1,44,100,100,0,0,0,1,0};
+static float SX=.33f,SY=.70f,SR=.17f,DB[NB+1][3];static int dbset;struct Cfg g_cfg={720,1,0,1,1,44,100,100,0,0,0,1,0,2};
 // layout editing: item i (16 = stick) at screen position, radius. Positions stay tied to the edge the button belongs to
 static void defs(void){if(dbset)return;dbset=1;for(int i=0;i<NB;i++){DB[i][0]=B[i].x;DB[i][1]=B[i].y;DB[i][2]=B[i].r;}DB[NB][0]=SX;DB[NB][1]=SY;DB[NB][2]=SR;}
 void tb_get(int i,float*x,float*y,float*r){defs();if(i==NB){*x=SX;*y=SY;*r=SR;}else{*x=B[i].right==2?W/2+B[i].x:B[i].right?W-B[i].x:B[i].x;*y=B[i].y;*r=B[i].r;}}
 void tb_set(int i,float x,float y,float r){defs();float lo=.03f,hi=.25f;r=r<lo?lo:r>hi?hi:r;x=x<r*.5f?r*.5f:x>W-r*.5f?W-r*.5f:x;y=y<r*.5f?r*.5f:y>1-r*.5f?1-r*.5f:y;if(i==NB){SX=x;SY=y;SR=r;}else{B[i].x=B[i].right==2?x-W/2:B[i].right?W-x:x;B[i].y=y;B[i].r=r;}}
 int tb_icon(int i){return i==NB?12:B[i].ic;}
 void tb_reset(void){defs();for(int i=0;i<NB;i++){B[i].x=DB[i][0];B[i].y=DB[i][1];B[i].r=DB[i][2];}SX=DB[NB][0];SY=DB[NB][1];SR=DB[NB][2];}
-static const char*CK[]={"height","fastgpu","limit","show","fps","opacity","size","camera","frametime","gpuload","cpuload","overlay","gputimes"};
-void cfg_load(const char*dir){defs();char p[600];snprintf(p,600,"%s/port.cfg",dir);FILE*f=fopen(p,"r");if(!f)return;char l[200],k[40];while(fgets(l,200,f)){float a,b,r;int i,v;if(sscanf(l,"button %d %f %f %f",&i,&a,&b,&r)==4&&i>=0&&i<=NB&&r>.02f&&r<.3f&&a>-3&&a<3&&b>=0&&b<=1){if(i==NB){SX=a;SY=b;SR=r;}else{B[i].x=a;B[i].y=b;B[i].r=r;}}else if(sscanf(l,"%39s %d",k,&v)==2)for(i=0;i<13;i++)if(!strcmp(k,CK[i]))((int*)&g_cfg)[i]=v;}fclose(f);
- struct Cfg*c=&g_cfg;if(c->height!=600&&c->height!=1080)c->height=720;if(c->opacity<0||c->opacity>100)c->opacity=44;if(c->size<50||c->size>200)c->size=100;if(c->camera<20||c->camera>300)c->camera=100;if(c->limit!=30&&c->limit!=60)c->limit=0;}
-void cfg_save(const char*dir){char p[600],t[620];snprintf(p,600,"%s/port.cfg",dir);snprintf(t,620,"%s.tmp",p);FILE*f=fopen(t,"w");if(!f)return;for(int i=0;i<13;i++)fprintf(f,"%s %d\n",CK[i],((int*)&g_cfg)[i]);for(int i=0;i<NB;i++)fprintf(f,"button %d %.4f %.4f %.4f\n",i,B[i].x,B[i].y,B[i].r);fprintf(f,"button %d %.4f %.4f %.4f\n",NB,SX,SY,SR);if(!fclose(f))rename(t,p);}
+static const char*CK[]={"height","fastgpu","limit","show","fps","opacity","size","camera","frametime","gpuload","cpuload","overlay","gputimes","snapmode"};
+void cfg_load(const char*dir){defs();char p[600];snprintf(p,600,"%s/port.cfg",dir);FILE*f=fopen(p,"r");if(!f)return;char l[200],k[40];while(fgets(l,200,f)){float a,b,r;int i,v;if(sscanf(l,"button %d %f %f %f",&i,&a,&b,&r)==4&&i>=0&&i<=NB&&r>.02f&&r<.3f&&a>-3&&a<3&&b>=0&&b<=1){if(i==NB){SX=a;SY=b;SR=r;}else{B[i].x=a;B[i].y=b;B[i].r=r;}}else if(sscanf(l,"%39s %d",k,&v)==2)for(i=0;i<14;i++)if(!strcmp(k,CK[i]))((int*)&g_cfg)[i]=v;}fclose(f);
+ struct Cfg*c=&g_cfg;if(c->height!=600&&c->height!=1080)c->height=720;if(c->opacity<0||c->opacity>100)c->opacity=44;if(c->size<50||c->size>200)c->size=100;if(c->camera<20||c->camera>300)c->camera=100;if(c->qmode<0||c->qmode>2)c->qmode=2;if(c->limit!=30&&c->limit!=60)c->limit=0;}
+void cfg_save(const char*dir){char p[600],t[620];snprintf(p,600,"%s/port.cfg",dir);snprintf(t,620,"%s.tmp",p);FILE*f=fopen(t,"w");if(!f)return;for(int i=0;i<14;i++)fprintf(f,"%s %d\n",CK[i],((int*)&g_cfg)[i]);for(int i=0;i<NB;i++)fprintf(f,"button %d %.4f %.4f %.4f\n",i,B[i].x,B[i].y,B[i].r);fprintf(f,"button %d %.4f %.4f %.4f\n",NB,SX,SY,SR);if(!fclose(f))rename(t,p);}
 void tb_width(float w){W=w;}
 static struct{int id,what;float x0,y0,x,y;}T[10];static pthread_mutex_t m=PTHREAD_MUTEX_INITIALIZER;static struct Pad tp;static float camx,camy;
 void tb_layout(void){W=(float)g_w/g_h;g_ntb=0;float z=g_cfg.size/100.f;for(int i=0;i<NB;i++){struct TB b={B[i].right==2?W/2+B[i].x:B[i].right?W-B[i].x:B[i].x,B[i].y,B[i].r*z,B[i].ic,0};g_tb[g_ntb++]=b;}g_tb[g_ntb++]=(struct TB){SX,SY,SR*z,12,0};g_tb[g_ntb++]=(struct TB){SX,SY,SR*.41f*z,13,0};}

@@ -21,6 +21,7 @@
 #include "launcher.h"
 #include "conv.h"
 #include <android/window.h>
+#include <dlfcn.h>
 extern ANativeWindow*shim_win;extern int shim_w,shim_h;
 void touch_event(int phase,int id,float x,float y);void touch_pad(struct Pad*o);
 static ANativeActivity*A;static pthread_mutex_t m=PTHREAD_MUTEX_INITIALIZER;static pthread_cond_t cv=PTHREAD_COND_INITIALIZER;
@@ -40,7 +41,7 @@ static void text(const char*s){text2(s,900,0);}
 static void waittap(void){pthread_mutex_lock(&m);tapped=0;showing=1;while(!tapped)pthread_cond_wait(&cv,&m);showing=0;pthread_mutex_unlock(&m);}
 static void die(const char*s){text(s);waittap();_exit(1);}
 // ---- called by the renderer each frame: blocks while the app is in the background
-void*plat_window(void){pthread_mutex_lock(&m);if(wantstop||!win){if(inuse){inuse=0;shim_win=0;pthread_cond_broadcast(&cv);}while(!win)pthread_cond_wait(&cv,&m);}if(resized&&inuse){resized=0;epoch++;lg("window resized");}if(!inuse){inuse=1;resized=0;shim_win=win;epoch++;ANativeWindow_setBuffersGeometry(win,0,0,0);ANativeWindow_acquire(win);lg("window %d attached",epoch);}int e=epoch;pthread_mutex_unlock(&m);return (void*)(uintptr_t)(0x1000+e*16);}
+static void driver_ok(void);static int drvtry;void*plat_window(void){{static int n;if(drvtry&&++n==120)driver_ok();}pthread_mutex_lock(&m);if(wantstop||!win){if(inuse){inuse=0;shim_win=0;pthread_cond_broadcast(&cv);}while(!win)pthread_cond_wait(&cv,&m);}if(resized&&inuse){resized=0;epoch++;lg("window resized");}if(!inuse){inuse=1;resized=0;shim_win=win;epoch++;ANativeWindow_setBuffersGeometry(win,0,0,0);ANativeWindow_acquire(win);lg("window %d attached",epoch);}int e=epoch;pthread_mutex_unlock(&m);return (void*)(uintptr_t)(0x1000+e*16);}
 void pad_poll(void){static int last=-1;extern int g_frame;if(last==g_frame)return;last=g_frame;struct Pad t;touch_pad(&t);pthread_mutex_lock(&m);if(padseen){t.b|=hw.b;if(hw.lt>t.lt)t.lt=hw.lt;if(hw.rt>t.rt)t.rt=hw.rt;if(hw.lx||hw.ly){t.lx=hw.lx;t.ly=hw.ly;}if(hw.rx||hw.ry){t.rx=hw.rx;t.ry=hw.ry;}}pthread_mutex_unlock(&m);g_pad=t;}
 // ---- first run: unpack the game files next to the saves
 static void mkdirs(char*p){for(char*k=p+1;*k;k++)if(*k=='/'){*k=0;mkdir(p,0770);*k='/';}}
@@ -55,6 +56,13 @@ int plat_storage(int ask){JNIEnv*e=0;(*A->vm)->AttachCurrentThread(A->vm,&e,0);i
   jobject i=(*e)->NewObject(e,ic,(*e)->GetMethodID(e,ic,"<init>","(Ljava/lang/String;Landroid/net/Uri;)V"),(*e)->NewStringUTF(e,"android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION"),u);(*e)->CallVoidMethod(e,A->clazz,start,i);
   if((*e)->ExceptionCheck(e)){(*e)->ExceptionClear(e);i=(*e)->NewObject(e,ic,(*e)->GetMethodID(e,ic,"<init>","(Ljava/lang/String;)V"),(*e)->NewStringUTF(e,"android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION"));(*e)->CallVoidMethod(e,A->clazz,start,i);}}
  if((*e)->ExceptionCheck(e)){(*e)->ExceptionDescribe(e);(*e)->ExceptionClear(e);ok=0;}(*A->vm)->DetachCurrentThread(A->vm);lg("storage access %d",ok);return ok;}
+// ---- custom GPU driver, loaded with adrenotools (kept in its own library, so phones that do not use it never touch it)
+extern void*(*g_xbGipa)(void*,const char*);static int drvtry;
+const char*plat_driverdir(void){static char p[500];snprintf(p,500,"%s/driver",A->internalDataPath);return p;}
+static void driver_open(void){char p[500],so[130]="";snprintf(p,500,"%s/driver.txt",root);FILE*f=fopen(p,"r");if(!f)return;if(fgets(so,130,f))so[strcspn(so,"\r\n")]=0;fclose(f);if(!*so)return;snprintf(p,500,"%s/driver_try",root);int t=open(p,O_CREAT|O_WRONLY,0660);if(t>=0){fsync(t);close(t);}drvtry=1;
+ Dl_info di;char lib[500]="",dd[520];if(dladdr((void*)driver_open,&di)&&di.dli_fname)snprintf(lib,500,"%s",di.dli_fname);char*s=strrchr(lib,'/');if(s)*s=0;snprintf(dd,520,"%s/",plat_driverdir());lg("custom driver %s, libraries in %s",so,lib);void*h=dlopen("libadreno.so",RTLD_NOW);if(!h){lg("custom driver: %s",dlerror());return;}
+ void*(*o)(int,int,const char*,const char*,const char*,const char*,const char*,void**)=dlsym(h,"adrenotools_open_libvulkan");void*vk=o?o(RTLD_NOW,1,0,lib,dd,so,0,0):0;if(!vk){const char*e=dlerror();lg("custom driver was not loaded: %s",e?e:"?");return;}g_xbGipa=dlsym(vk,"vkGetInstanceProcAddr");lg("custom driver: %s",g_xbGipa?"loaded":"no entry point");}
+static void driver_ok(void){char p[500];snprintf(p,500,"%s/driver_try",root);unlink(p);}
 // ---- cut scenes are played from inside the package
 int plat_video(const char*name,s64*off,s64*len){char p[300];snprintf(p,300,"video/%s",name);AAsset*a=AAssetManager_open(A->assetManager,p,AASSET_MODE_UNKNOWN);if(!a)return -1;off64_t o=0,l=0;int fd=AAsset_openFileDescriptor64(a,&o,&l);AAsset_close(a);*off=o;*len=l;if(fd<0)lg("video %s is packed wrong",name);return fd;}
 // copies that earlier versions unpacked are no longer needed
@@ -82,8 +90,8 @@ static void*game(void*u){(void)u;char lp[500],pp[500],dm[500];snprintf(lp,500,"%
  char b1[92]="",b2[92]="",b3[92]="";__system_property_get("ro.product.model",b1);__system_property_get("ro.build.version.release",b2);__system_property_get("ro.hardware",b3);lg("X-Blades port: %s Android %s %s, page %ld",b1,b2,b3,sysconf(_SC_PAGESIZE));
  pthread_mutex_lock(&m);while(!win)pthread_cond_wait(&cv,&m);int W=winw,H=winh;pthread_mutex_unlock(&m);if(W<H){int t=W;W=H;H=t;}g_h=720;g_w=(int)((long long)720*W/H+4)/8*8;if(g_w<1280)g_w=1280;shim_w=W;shim_h=H;lg("screen %dx%d, game %dx%d",W,H,g_w,g_h);
  unpack();tidyvideos();{int q=launcher();cv_stop();g_h=g_cfg.height;g_w=la_width(g_h);la_save(g_w,g_h);if(q==2)_exit(0);if(!la_ready())die("\nThe game files are missing.\nTap to close.");lg("game files: %s",*g_game?g_game:"own folder");}char ud[500];snprintf(ud,500,"%s/userdata",root);mkdir(ud,0770);tb_layout();g_overlay=1;lg("options: %dx%d limit %d fps %d",g_w,g_h,g_cfg.limit,g_cfg.fps);
- chdir(root);setenv("DXVK_LOG_LEVEL","info",1);if(g_cfg.fast)setenv("XB_ASTC","1",1);setenv("DXVK_LOG_PATH","none",1);setenv("DXVK_STATE_CACHE_PATH",root,1);{char h[200];sprintf(h,"%s%s%s%s%sposx=%d",g_cfg.fps?"fps,":"",g_cfg.ftime?"frametimes,":"",g_cfg.gpu?"gpuload,":"",g_cfg.cpu?"cpuload,":"",g_cfg.gputime?"gputimes,":"",g_cfg.hudpos?shim_w*585/1000:8);if(g_cfg.gputime)setenv("XB_GPUTIME","1",1);if(g_cfg.fps|g_cfg.ftime|g_cfg.gpu|g_cfg.cpu|g_cfg.gputime)setenv("DXVK_HUD",h,1);}if(g_cfg.limit){char l[8];sprintf(l,"%d",g_cfg.limit);setenv("DXVK_FRAME_RATE",l,1);}
- fastcores();int k=open(dm,O_CREAT|O_WRONLY,0660);if(k>=0)close(k);game_main(root,0);unlink(dm);_exit(0);}
+ chdir(root);setenv("DXVK_LOG_LEVEL","info",1);if(g_cfg.fast)setenv("XB_ASTC","1",1);{char dt[500];snprintf(dt,500,"%s/driver.txt",root);int q=access(dt,F_OK)?g_cfg.qmode:0;if(la_adreno()){lg("snapdragon mode %d",q);if(q>=1){setenv("XB_OLDGFX","1",1);setenv("XB_NOSPLIT","1",1);}if(q>=2)setenv("XB_NOUBWC","1",1);}}setenv("DXVK_LOG_PATH","none",1);setenv("DXVK_STATE_CACHE_PATH",root,1);{char h[200];sprintf(h,"%s%s%s%s%sposx=%d",g_cfg.fps?"fps,":"",g_cfg.ftime?"frametimes,":"",g_cfg.gpu?"gpuload,":"",g_cfg.cpu?"cpuload,":"",g_cfg.gputime?"gputimes,":"",g_cfg.hudpos?shim_w*585/1000:8);if(g_cfg.gputime)setenv("XB_GPUTIME","1",1);if(g_cfg.fps|g_cfg.ftime|g_cfg.gpu|g_cfg.cpu|g_cfg.gputime)setenv("DXVK_HUD",h,1);}if(g_cfg.limit){char l[8];sprintf(l,"%d",g_cfg.limit);setenv("DXVK_FRAME_RATE",l,1);}
+ fastcores();driver_open();int k=open(dm,O_CREAT|O_WRONLY,0660);if(k>=0)close(k);game_main(root,0);unlink(dm);_exit(0);}
 void plat_clean_exit(void){char dm[500];snprintf(dm,500,"%s/running",root);unlink(dm);}
 // ---- input
 static void key(int k,int dn){if(lmode){if(dn&&(k==AKEYCODE_BUTTON_A||k==AKEYCODE_BUTTON_START))qput(10,0,0,0);return;}static const struct{int k;u16 b;}t[]={{AKEYCODE_BUTTON_A,0x1000},{AKEYCODE_BUTTON_B,0x2000},{AKEYCODE_BUTTON_X,0x4000},{AKEYCODE_BUTTON_Y,0x8000},{AKEYCODE_BUTTON_L1,0x100},{AKEYCODE_BUTTON_R1,0x200},{AKEYCODE_BUTTON_THUMBL,0x40},{AKEYCODE_BUTTON_THUMBR,0x80},{AKEYCODE_BUTTON_START,0x10},{AKEYCODE_BUTTON_SELECT,0x20},{AKEYCODE_DPAD_UP,1},{AKEYCODE_DPAD_DOWN,2},{AKEYCODE_DPAD_LEFT,4},{AKEYCODE_DPAD_RIGHT,8}};pthread_mutex_lock(&m);padseen=1;for(int i=0;i<14;i++)if(t[i].k==k){if(dn)hw.b|=t[i].b;else hw.b&=~t[i].b;}if(k==AKEYCODE_BUTTON_L2)hw.lt=dn?255:0;if(k==AKEYCODE_BUTTON_R2)hw.rt=dn?255:0;pthread_mutex_unlock(&m);}

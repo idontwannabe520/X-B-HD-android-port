@@ -22,6 +22,6 @@ struct TB{float x,y,r;int ic,on;};extern struct TB g_tb[32];extern int g_ntb,g_o
 void rt_where(C*c);
 void rt_scriptpatch(void);
 // port options (kept in port.cfg next to the saves)
-struct Cfg{int height,fast,limit,show,fps,opacity,size,camera,ftime,gpu,cpu,hudpos,gputime;};extern struct Cfg g_cfg;
+struct Cfg{int height,fast,limit,show,fps,opacity,size,camera,ftime,gpu,cpu,hudpos,gputime,qmode;};extern struct Cfg g_cfg;
 void cfg_load(const char*dir);void cfg_save(const char*dir);void tb_get(int i,float*x,float*y,float*r);void tb_set(int i,float x,float y,float r);int tb_icon(int i);void tb_reset(void);void tb_width(float w);
 extern char g_game[500]; // the player's own copy of the game (read only), may be empty

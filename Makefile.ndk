@@ -2,13 +2,23 @@ B=android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin
 CC=$(B)/aarch64-linux-android30-clang
 build/n/theora.o: F+=-O3
 F=-O2 -w -fPIC -fno-strict-aliasing -ffp-contract=off
-O=$(patsubst genr/%.c,build/n/%.o,$(wildcard genr/*.c)) $(addprefix build/n/,core.o win32.o touch.o launcher.o vid.o conv.o theora.o android.o d3d.o snd.o aaudio.o)
+O=$(patsubst genr/%.c,build/n/%.o,$(wildcard genr/*.c)) $(addprefix build/n/,core.o win32.o touch.o launcher.o vid.o conv.o theora.o driver.o android.o d3d.o snd.o aaudio.o)
 build/apk/lib/arm64-v8a/libmain.so: $(O)
 	@mkdir -p build/apk/lib/arm64-v8a
-	$(CC)++ -shared -static-libstdc++ -o $@ $^ -Lbuild/dxvkn/src/d3d9 -Lbuild/n -ldxvk_d3d9 -lSDL2 -landroid -laaudio -lmediandk -lEGL -lGLESv2 -llog -lm -ldl -Wl,-z,max-page-size=16384 -Wl,-u,ANativeActivity_onCreate
+	$(CC)++ -shared -static-libstdc++ -o $@ $^ -Lbuild/dxvkn/src/d3d9 -Lbuild/n -ldxvk_d3d9 -lSDL2 -landroid -laaudio -lmediandk -lEGL -lGLESv2 -llog -lm -ldl -lz -Wl,-z,max-page-size=16384 -Wl,-u,ANativeActivity_onCreate
 build/n/%.o: genr/%.c rt/cpu.h
 	$(CC) $(F) -c $< -o $@
 build/n/%.o: rt/%.c rt/cpu.h rt/rt.h
 	$(CC) $(F) -c $< -o $@
 build/n/d3d.o: rt/d3d.cpp rt/d3d_gen2.inc rt/cpu.h rt/rt.h
 	$(CC)++ -std=c++17 $(F) -Ithird/sdlinc -Ithird/dxvk-native/include/native/windows -Ithird/dxvk-native/include/native/directx -c $< -o $@
+# custom GPU drivers (adrenotools) and the small window layer
+AT=third/adrenotools
+AI=-I$(AT)/include -I$(AT)/nsbypass -I$(AT)/src -I$(AT)/src/hook
+AF=-O2 -fPIC -w -std=c++20 -fvisibility=hidden -shared -static-libstdc++ -Wl,-z,max-page-size=16384
+.PHONY: extra
+extra:
+	$(CC) -O2 -w -fPIC -shared -Wl,-soname,libSDL2.so -Ithird/sdlinc -o build/n/libSDL2.so rt/sdlshim.c -lvulkan -landroid -Wl,-z,max-page-size=16384
+	$(CC)++ $(AF) $(AI) -Wl,-soname,libadreno.so -fvisibility=default -o build/n/libadreno.so $(AT)/src/driver.cpp $(AT)/nsbypass/*.cpp -landroid -llog -ldl
+	$(CC)++ $(AF) $(AI) -Wl,-soname,libhook_impl.so -o build/n/libhook_impl.so $(AT)/src/hook/hook_impl.cpp $(AT)/nsbypass/*.cpp -landroid -llog -ldl
+	$(CC) -O2 -fPIC -w -shared -fvisibility=hidden $(AI) -Wl,-soname,libmain_hook.so -Wl,-z,global -Wl,-z,max-page-size=16384 -o build/n/libmain_hook.so $(AT)/src/hook/main_hook.c -Lbuild/n -lhook_impl

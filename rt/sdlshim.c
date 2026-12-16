@@ -6,6 +6,7 @@
 #include <vulkan/vulkan.h>
 #include <string.h>
 #define X __attribute__((visibility("default")))
+X PFN_vkGetInstanceProcAddr g_xbGipa; // set when a custom GPU driver is loaded
 X ANativeWindow*shim_win;X int shim_w=1280,shim_h=720;
 X const char*SDL_GetError(void){return "shim";}
 X SDL_Window*SDL_CreateWindow(const char*t,int x,int y,int w,int h,Uint32 f){return (SDL_Window*)0x1000;}
@@ -25,4 +26,4 @@ X int SDL_GetCurrentDisplayMode(int d,SDL_DisplayMode*m){return md(5,m);}
 X int SDL_GetDesktopDisplayMode(int d,SDL_DisplayMode*m){return md(5,m);}
 X SDL_DisplayMode*SDL_GetClosestDisplayMode(int d,const SDL_DisplayMode*a,SDL_DisplayMode*b){*b=*a;return b;}
 X SDL_bool SDL_Vulkan_GetInstanceExtensions(SDL_Window*w,unsigned*n,const char**o){if(o&&*n>=2){o[0]="VK_KHR_surface";o[1]="VK_KHR_android_surface";}*n=2;return SDL_TRUE;}
-X SDL_bool SDL_Vulkan_CreateSurface(SDL_Window*w,VkInstance i,VkSurfaceKHR*s){PFN_vkCreateAndroidSurfaceKHR f=(PFN_vkCreateAndroidSurfaceKHR)vkGetInstanceProcAddr(i,"vkCreateAndroidSurfaceKHR");VkAndroidSurfaceCreateInfoKHR c={VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,0,0,shim_win};return f&&shim_win&&f(i,&c,0,s)==VK_SUCCESS?SDL_TRUE:SDL_FALSE;}
+X SDL_bool SDL_Vulkan_CreateSurface(SDL_Window*w,VkInstance i,VkSurfaceKHR*s){PFN_vkCreateAndroidSurfaceKHR f=(PFN_vkCreateAndroidSurfaceKHR)(g_xbGipa?g_xbGipa:vkGetInstanceProcAddr)(i,"vkCreateAndroidSurfaceKHR");VkAndroidSurfaceCreateInfoKHR c={VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,0,0,shim_win};return f&&shim_win&&f(i,&c,0,s)==VK_SUCCESS?SDL_TRUE:SDL_FALSE;}

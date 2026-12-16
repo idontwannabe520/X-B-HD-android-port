@@ -4,7 +4,7 @@ from cryptography.hazmat.primitives import hashes,serialization as ser
 # usage: mkapk.py OUT [game file relative paths...]
 out_p=sys.argv[1]; files=sys.argv[2:]; G='run/game/'
 B=zipfile.ZipFile('pkg/base.apk'); ent=[(i.filename,B.read(i.filename),i.filename!='resources.arsc') for i in B.infolist()]
-for n,p in [('libmain.so','build/apk/lib/arm64-v8a/libmain.so'),('libdxvk_d3d9.so','build/dxvkn/src/d3d9/libdxvk_d3d9.so'),('libSDL2.so','build/n/libSDL2.so')]:
+for n,p in [('libmain.so','build/apk/lib/arm64-v8a/libmain.so'),('libdxvk_d3d9.so','build/dxvkn/src/d3d9/libdxvk_d3d9.so'),('libSDL2.so','build/n/libSDL2.so'),('libadreno.so','build/n/libadreno.so'),('libhook_impl.so','build/n/libhook_impl.so'),('libmain_hook.so','build/n/libmain_hook.so')]:
     s='/tmp/'+n; assert os.system(f'android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip -o {s} {p}')==0; ent.append(('lib/arm64-v8a/'+n,open(s,'rb').read(),True))
 def data(f):
     d=open(G+f,'rb').read()

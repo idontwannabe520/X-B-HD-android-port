@@ -16,7 +16,7 @@ index 4a882e9..137fdf9 100644
  }
 \ No newline at end of file
 diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
-index 7af7f51..618bc0e 100644
+index 7af7f51..0c54a3e 100644
 --- a/src/d3d9/d3d9_device.cpp
 +++ b/src/d3d9/d3d9_device.cpp
 @@ -1250,6 +1250,18 @@ namespace dxvk {
@@ -77,7 +77,7 @@ index 7af7f51..618bc0e 100644
  
        // Clear render targets if we need to.
        if (Flags & D3DCLEAR_TARGET) {
-@@ -3833,11 +3866,20 @@ namespace dxvk {
+@@ -3833,11 +3866,28 @@ namespace dxvk {
  
    DxvkDeviceFeatures D3D9DeviceEx::GetDeviceFeatures(const Rc<DxvkAdapter>& adapter) {
      DxvkDeviceFeatures supported = adapter->features();
@@ -89,6 +89,14 @@ index 7af7f51..618bc0e 100644
 +      g_xbASTC = getenv("XB_ASTC")[0] == '2' ? 2
 +        : supported.core.features.textureCompressionASTC_LDR && (astc.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? 1 : 0;
 +    }
++    // Qualcomm's driver has no "scaled" vertex formats: whatever uses them would be read as zero.
++    // Such inputs are fetched as normalized values and scaled back in the vertex shader.
++    g_xbAdreno = adapter->deviceProperties().vendorID == 0x5143 || getenv("XB_QCOM");
++    fprintf(stderr, "gpu: %s, driver %x, adreno %u\n", adapter->deviceProperties().deviceName, adapter->deviceProperties().driverVersion, g_xbAdreno);
++    { auto has = [&] (VkFormat f) { return (adapter->formatProperties(f).bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0; };
++      g_xbScaled = getenv("XB_NOSCALED") ? 7
++        : (has(VK_FORMAT_R16G16_SSCALED) ? 0 : 1) | (has(VK_FORMAT_R16G16B16A16_SSCALED) ? 0 : 2) | (has(VK_FORMAT_R8G8B8A8_USCALED) ? 0 : 4);
++      fprintf(stderr, "vertex formats emulated: %u\n", g_xbScaled); }
 +    Logger::info(str::format("XB features: ASTC ", g_xbASTC, " BC ", supported.core.features.textureCompressionBC, " clipdist ", supported.core.features.shaderClipDistance, " depthclamp ", supported.core.features.depthClamp, " geom ", supported.core.features.geometryShader, " multivp ", supported.core.features.multiViewport, " fillmode ", supported.core.features.fillModeNonSolid));
      DxvkDeviceFeatures enabled = {};
  
@@ -100,7 +108,7 @@ index 7af7f51..618bc0e 100644
      enabled.extRobustness2.robustBufferAccess2 = supported.extRobustness2.robustBufferAccess2;
  
      enabled.extMemoryPriority.memoryPriority = supported.extMemoryPriority.memoryPriority;
-@@ -3854,34 +3896,35 @@ namespace dxvk {
+@@ -3854,34 +3904,35 @@ namespace dxvk {
      enabled.core.features.vertexPipelineStoresAndAtomics = supported.core.features.vertexPipelineStoresAndAtomics;
  
      // DXVK Meta
@@ -149,7 +157,7 @@ index 7af7f51..618bc0e 100644
  
      // Enable depth bounds test if we support it.
      enabled.core.features.depthBounds = supported.core.features.depthBounds;
-@@ -5428,7 +5471,7 @@ namespace dxvk {
+@@ -5428,7 +5479,7 @@ namespace dxvk {
          m_state.renderTargets[i]->GetRenderTargetLayout() };
      }
  
@@ -158,7 +166,7 @@ index 7af7f51..618bc0e 100644
        const DxvkImageCreateInfo& dsImageInfo = m_state.depthStencil->GetCommonTexture()->GetImage()->info();
        const bool depthWrite = m_state.renderStates[D3DRS_ZWRITEENABLE];
  
-@@ -5958,6 +6001,13 @@ namespace dxvk {
+@@ -5958,6 +6009,13 @@ namespace dxvk {
  
      UpdateFog();
  
@@ -172,7 +180,45 @@ index 7af7f51..618bc0e 100644
      if (m_flags.test(D3D9DeviceFlag::DirtyFramebuffer))
        BindFramebuffer();
  
-@@ -7216,4 +7266,50 @@ namespace dxvk {
+@@ -6159,6 +6217,7 @@ namespace dxvk {
+ 
+         uint32_t attrMask = 0;
+         uint32_t bindMask = 0;
++        uint32_t scaled = 0;
+ 
+         const auto& isgn = cVertexShader != nullptr
+           ? GetCommonShader(cVertexShader)->GetIsgn()
+@@ -6183,6 +6242,19 @@ namespace dxvk {
+               attrib.format  = DecodeDecltype(D3DDECLTYPE(element.Type));
+               attrib.offset  = element.Offset;
+ 
++              if (unlikely(g_xbScaled) && cVertexShader != nullptr && i < 16) {
++                if (attrib.format == VK_FORMAT_R16G16_SSCALED && (g_xbScaled & 1)) {
++                  attrib.format = VK_FORMAT_R16G16_SNORM;
++                  scaled |= 1u << (2 * i);
++                } else if (attrib.format == VK_FORMAT_R16G16B16A16_SSCALED && (g_xbScaled & 2)) {
++                  attrib.format = VK_FORMAT_R16G16B16A16_SNORM;
++                  scaled |= 2u << (2 * i);
++                } else if (attrib.format == VK_FORMAT_R8G8B8A8_USCALED && (g_xbScaled & 4)) {
++                  attrib.format = VK_FORMAT_R8G8B8A8_UNORM;
++                  scaled |= 3u << (2 * i);
++                }
++              }
++
+               cIaState.streamsUsed |= 1u << attrib.binding;
+               break;
+             }
+@@ -6226,6 +6298,9 @@ namespace dxvk {
+         uint32_t attrCount = CompactSparseList(attrList.data(), attrMask);
+         uint32_t bindCount = CompactSparseList(bindList.data(), bindMask);
+ 
++        if (unlikely(g_xbScaled))
++          ctx->setSpecConstant(VK_PIPELINE_BIND_POINT_GRAPHICS, D3D9SpecConstantId::ScaledInputs, scaled);
++
+         ctx->setInputLayout(
+           attrCount, attrList.data(),
+           bindCount, bindList.data());
+@@ -7216,4 +7291,51 @@ namespace dxvk {
      return D3D_OK;
    }
  
@@ -196,15 +242,16 @@ index 7af7f51..618bc0e 100644
 +  }
 +
 +
-+  void D3D9DeviceEx::XbDiscard(IDirect3DSurface9* pSurface) {
++  void D3D9DeviceEx::XbDiscard(IDirect3DSurface9* pSurface, bool clear) {
 +    D3D9DeviceLock lock = LockDevice();
 +
 +    auto surface = static_cast<D3D9Surface*>(pSurface);
 +    auto view = surface->GetRenderTargetView(false);
 +
 +    if (view != nullptr) {
-+      EmitCs([cView = view] (DxvkContext* ctx) {
-+        ctx->discardImageView(cView, VK_IMAGE_ASPECT_COLOR_BIT);
++      EmitCs([cView = view, cClear = clear && g_xbAdreno] (DxvkContext* ctx) {
++        if (cClear) ctx->clearRenderTarget(cView, VK_IMAGE_ASPECT_COLOR_BIT, VkClearValue());
++        else ctx->discardImageView(cView, VK_IMAGE_ASPECT_COLOR_BIT);
 +      });
 +    }
 +  }
@@ -218,13 +265,13 @@ index 7af7f51..618bc0e 100644
 +    static_cast<dxvk::D3D9DeviceEx*>(dev)->XbResolveDepth(src, dst);
 +  }
 +
-+  DLLEXPORT void xb_discard(IDirect3DDevice9* dev, IDirect3DSurface9* s) {
-+    static_cast<dxvk::D3D9DeviceEx*>(dev)->XbDiscard(s);
++  DLLEXPORT void xb_discard(IDirect3DDevice9* dev, IDirect3DSurface9* s, int clear) {
++    static_cast<dxvk::D3D9DeviceEx*>(dev)->XbDiscard(s, clear);
 +  }
 +
  }
 diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
-index 5726041..dbcb220 100644
+index 5726041..781f8d9 100644
 --- a/src/d3d9/d3d9_device.h
 +++ b/src/d3d9/d3d9_device.h
 @@ -92,7 +92,7 @@ namespace dxvk {
@@ -243,7 +290,7 @@ index 5726041..dbcb220 100644
 +  public:
 +    // Port helpers: resolve a multisampled depth buffer, forget the contents of a target
 +    void XbResolveDepth(IDirect3DSurface9* pSrc, IDirect3DSurface9* pDst);
-+    void XbDiscard(IDirect3DSurface9* pSurface);
++    void XbDiscard(IDirect3DSurface9* pSurface, bool clear);
 +
 +    // Tile based GPUs: every render pass loads and stores all bound targets,
 +    // so keep passes together and leave out targets that are not used.
@@ -311,11 +358,26 @@ index 424d041..8cb2552 100644
      // NVIDIA do not support 16-bit depth buffers with stencil on Vulkan,
      // so we have to fall back to a 32-bit depth format.
      m_d16s8Support = CheckImageFormatSupport(adapter, VK_FORMAT_D16_UNORM_S8_UINT,
+diff --git a/src/d3d9/d3d9_spec_constants.h b/src/d3d9/d3d9_spec_constants.h
+index 7a8a33d..3b13319 100644
+--- a/src/d3d9/d3d9_spec_constants.h
++++ b/src/d3d9/d3d9_spec_constants.h
+@@ -19,6 +19,9 @@ namespace dxvk {
+     Fetch4            = 9,
+ 
+     SamplerDepthMode  = 10,
++
++    // Two bits per vertex input: 1 SHORT2, 2 SHORT4, 3 UBYTE4 (see g_xbScaled)
++    ScaledInputs      = 11,
+   };
+ 
+ }
+\ No newline at end of file
 diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
-index 673ac04..fca3e82 100644
+index 673ac04..6627f51 100644
 --- a/src/d3d9/d3d9_swapchain.cpp
 +++ b/src/d3d9/d3d9_swapchain.cpp
-@@ -863,6 +863,16 @@ namespace dxvk {
+@@ -863,6 +863,18 @@ namespace dxvk {
        m_backBuffers[i]->Swap(m_backBuffers[i - 1].ptr());
  
      m_parent->m_flags.set(D3D9DeviceFlag::DirtyFramebuffer);
@@ -326,13 +388,15 @@ index 673ac04..fca3e82 100644
 +      m_parent->EmitCs([
 +        cView = m_backBuffers[0]->GetRenderTargetView(false)
 +      ] (DxvkContext* ctx) {
-+        ctx->discardImageView(cView, VK_IMAGE_ASPECT_COLOR_BIT);
++        // Adreno shows leftover memory as bright colours wherever nothing is drawn; a clear costs the same
++        if (g_xbAdreno) ctx->clearRenderTarget(cView, VK_IMAGE_ASPECT_COLOR_BIT, VkClearValue());
++        else ctx->discardImageView(cView, VK_IMAGE_ASPECT_COLOR_BIT);
 +      });
 +    }
    }
  
  
-@@ -894,7 +904,7 @@ namespace dxvk {
+@@ -894,7 +906,7 @@ namespace dxvk {
      // Recreate swap chain if the previous present call failed
      VkResult status = m_device->waitForSubmission(&m_presentStatus);
  
@@ -341,7 +405,7 @@ index 673ac04..fca3e82 100644
        RecreateSwapChain(m_vsync);
    }
  
-@@ -941,6 +951,7 @@ namespace dxvk {
+@@ -941,6 +953,7 @@ namespace dxvk {
      presenterDesc.numPresentModes = PickPresentModes(false, presenterDesc.presentModes);
      presenterDesc.fullScreenExclusive = PickFullscreenMode();
  
@@ -349,7 +413,7 @@ index 673ac04..fca3e82 100644
      m_presenter = new vk::Presenter(m_window,
        m_device->adapter()->vki(),
        m_device->vkd(),
-@@ -1170,7 +1181,8 @@ namespace dxvk {
+@@ -1170,7 +1183,8 @@ namespace dxvk {
    uint32_t D3D9SwapChainEx::PickImageCount(
            UINT                      Preferred) {
      int32_t option = m_parent->GetOptions()->numBackBuffers;
@@ -488,7 +552,7 @@ index c1321e0..58b2814 100644
  }
 \ No newline at end of file
 diff --git a/src/dxso/dxso_compiler.cpp b/src/dxso/dxso_compiler.cpp
-index f7bd312..efe0fb0 100644
+index f7bd312..66927fe 100644
 --- a/src/dxso/dxso_compiler.cpp
 +++ b/src/dxso/dxso_compiler.cpp
 @@ -87,6 +87,35 @@ namespace dxvk {
@@ -546,7 +610,53 @@ index f7bd312..efe0fb0 100644
  
      // Only VS needs this, because PS has
      // non-indexable specialized output regs
-@@ -3725,7 +3757,7 @@ void DxsoCompiler::emitControlFlowGenericLoop(
+@@ -3181,6 +3213,14 @@ void DxsoCompiler::emitControlFlowGenericLoop(
+ 
+   void DxsoCompiler::emitInputSetup() {
+     uint32_t pointCoord = 0;
++    uint32_t scaledSpec = 0;
++
++    if (g_xbScaled && m_programInfo.type() == DxsoProgramType::VertexShader) {
++      scaledSpec = m_module.specConst32(m_module.defIntType(32, 0), 0);
++      m_module.decorateSpecId(scaledSpec, getSpecId(D3D9SpecConstantId::ScaledInputs));
++      m_module.setDebugName(scaledSpec, "scaledInputs");
++    }
++
+     D3D9PointSizeInfoPS pointInfo;
+ 
+     if (m_programInfo.type() == DxsoProgramType::PixelShader) {
+@@ -3226,6 +3266,30 @@ void DxsoCompiler::emitControlFlowGenericLoop(
+ 
+       DxsoRegisterValue indexVal = this->emitValueLoad(inputPtr);
+ 
++      if (scaledSpec && i < 16) {
++        // normalized value * range, rounded, is exactly the integer that was stored
++        uint32_t uintType = m_module.defIntType(32, 0);
++        uint32_t boolType = m_module.defBoolType();
++        uint32_t bvecType = m_module.defVectorType(boolType, 4);
++        uint32_t kind = m_module.opBitFieldUExtract(uintType, scaledSpec, m_module.constu32(2 * i), m_module.constu32(2));
++
++        const std::array<uint32_t, 3> ranges = {
++          m_module.constvec4f32(32767.0f, 32767.0f, 1.0f, 1.0f),
++          m_module.constvec4f32(32767.0f, 32767.0f, 32767.0f, 32767.0f),
++          m_module.constvec4f32(255.0f, 255.0f, 255.0f, 255.0f) };
++
++        uint32_t result = indexVal.id;
++
++        for (uint32_t k = 0; k < 3; k++) {
++          uint32_t is = m_module.opIEqual(boolType, kind, m_module.constu32(k + 1));
++          std::array<uint32_t, 4> is4 = { is, is, is, is };
++          uint32_t val = m_module.opRoundEven(typeId, m_module.opFMul(typeId, indexVal.id, ranges[k]));
++          result = m_module.opSelect(typeId, m_module.opCompositeConstruct(bvecType, 4, is4.data()), val, result);
++        }
++
++        indexVal.id = result;
++      }
++
+       DxsoRegisterValue workingReg;
+       workingReg.type = indexVal.type;
+ 
+@@ -3725,7 +3789,7 @@ void DxsoCompiler::emitControlFlowGenericLoop(
        m_vs.functionId, 0, nullptr);
      this->emitLinkerOutputSetup();
  
@@ -773,7 +883,7 @@ index 5dda8db..a8f330d 100644
      DxvkDevice*         m_device;
      Rc<vk::DeviceFn>    m_vkd;
 diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
-index a1c67a9..ef6f898 100644
+index a1c67a9..85673ac 100644
 --- a/src/dxvk/dxvk_context.cpp
 +++ b/src/dxvk/dxvk_context.cpp
 @@ -1,3 +1,7 @@
@@ -784,7 +894,41 @@ index a1c67a9..ef6f898 100644
  #include <cstring>
  #include <vector>
  #include <utility>
-@@ -3971,6 +3975,9 @@ namespace dxvk {
+@@ -612,8 +616,9 @@ namespace dxvk {
+       VkClearRect clearRect;
+       clearRect.rect.offset.x       = 0;
+       clearRect.rect.offset.y       = 0;
+-      clearRect.rect.extent.width   = imageView->mipLevelExtent(0).width;
+-      clearRect.rect.extent.height  = imageView->mipLevelExtent(0).height;
++      // never reach outside the area being rendered: the view can be larger than the framebuffer
++      clearRect.rect.extent.width   = std::min(imageView->mipLevelExtent(0).width, m_state.om.framebuffer->size().width);
++      clearRect.rect.extent.height  = std::min(imageView->mipLevelExtent(0).height, m_state.om.framebuffer->size().height);
+       clearRect.baseArrayLayer      = 0;
+       clearRect.layerCount          = imageView->info().numLayers;
+ 
+@@ -3175,7 +3180,20 @@ namespace dxvk {
+     clearRect.baseArrayLayer      = 0;
+     clearRect.layerCount          = imageView->info().numLayers;
+ 
+-    m_cmd->cmdClearAttachments(1, &clearInfo, 1, &clearRect);
++    bool inside = true;
++
++    if (attachmentIndex >= 0) {
++      auto size = m_state.om.framebuffer->size();
++      inside = uint32_t(offset.x) < size.width && uint32_t(offset.y) < size.height;
++
++      if (inside) {
++        clearRect.rect.extent.width  = std::min(extent.width,  size.width  - uint32_t(offset.x));
++        clearRect.rect.extent.height = std::min(extent.height, size.height - uint32_t(offset.y));
++      }
++    }
++
++    if (inside)
++      m_cmd->cmdClearAttachments(1, &clearInfo, 1, &clearRect);
+ 
+     // Unbind temporary framebuffer
+     if (attachmentIndex < 0)
+@@ -3971,6 +3989,9 @@ namespace dxvk {
    
    
    void DxvkContext::spillRenderPass(bool suspend) {
@@ -794,7 +938,7 @@ index a1c67a9..ef6f898 100644
      if (m_flags.test(DxvkContextFlag::GpRenderPassBound)) {
        m_flags.clr(DxvkContextFlag::GpRenderPassBound);
  
-@@ -4009,6 +4016,9 @@ namespace dxvk {
+@@ -4009,6 +4030,9 @@ namespace dxvk {
            uint32_t              clearValueCount,
      const VkClearValue*         clearValues) {
      const DxvkFramebufferSize fbSize = framebuffer->size();
@@ -804,7 +948,7 @@ index a1c67a9..ef6f898 100644
      
      VkRect2D renderArea;
      renderArea.offset = VkOffset2D { 0, 0 };
-@@ -4023,6 +4033,35 @@ namespace dxvk {
+@@ -4023,6 +4047,35 @@ namespace dxvk {
      info.clearValueCount      = clearValueCount;
      info.pClearValues         = clearValues;
      
@@ -981,10 +1125,36 @@ index 96bdb05..aa5095b 100644
  
      VkPipelineMultisampleStateCreateInfo msInfo;
 diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
-index f849a72..3fe3777 100644
+index f849a72..ff0815b 100644
 --- a/src/dxvk/dxvk_image.cpp
 +++ b/src/dxvk/dxvk_image.cpp
-@@ -209,6 +209,14 @@ namespace dxvk {
+@@ -39,6 +39,14 @@ namespace dxvk {
+     info.queueFamilyIndexCount = 0;
+     info.pQueueFamilyIndices   = nullptr;
+     info.initialLayout         = createInfo.initialLayout;
++
++    const bool isTarget = createInfo.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
++
++    // Without a list of view formats the driver has to keep the picture uncompressed
++    if (g_xbAdreno && getenv("XB_NOUBWC") && (createInfo.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
++      info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++      info.pNext  = nullptr;
++    }
+     
+     if (m_vkd->vkCreateImage(m_vkd->device(),
+           &info, nullptr, &m_image.image) != VK_SUCCESS) {
+@@ -84,6 +92,10 @@ namespace dxvk {
+     m_vkd->vkGetImageMemoryRequirements2(
+       m_vkd->device(), &memReqInfo, &memReq);
+  
++    // render targets get memory of their own, away from everything else
++    if (g_xbAdreno && isTarget)
++      dedicatedRequirements.prefersDedicatedAllocation = VK_TRUE;
++
+     if (info.tiling != VK_IMAGE_TILING_LINEAR && !dedicatedRequirements.prefersDedicatedAllocation) {
+       memReq.memoryRequirements.size      = align(memReq.memoryRequirements.size,       memAlloc.bufferImageGranularity());
+       memReq.memoryRequirements.alignment = align(memReq.memoryRequirements.alignment , memAlloc.bufferImageGranularity());
+@@ -209,6 +221,14 @@ namespace dxvk {
      viewInfo.components       = m_info.swizzle;
      viewInfo.subresourceRange = subresourceRange;
  
@@ -1000,10 +1170,31 @@ index f849a72..3fe3777 100644
        viewInfo.components = {
          VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
 diff --git a/src/dxvk/dxvk_meta_blit.cpp b/src/dxvk/dxvk_meta_blit.cpp
-index 7956b2e..452b56d 100644
+index 7956b2e..f6090e0 100644
 --- a/src/dxvk/dxvk_meta_blit.cpp
 +++ b/src/dxvk/dxvk_meta_blit.cpp
-@@ -522,7 +522,7 @@ namespace dxvk {
+@@ -1,3 +1,4 @@
++#include "dxvk_renderpass.h"
+ #include "dxvk_device.h"
+ #include "dxvk_meta_blit.h"
+ 
+@@ -178,6 +179,7 @@ namespace dxvk {
+     info.pDependencies          = nullptr;
+     
+     VkRenderPass result = VK_NULL_HANDLE;
++    xbFixedDependencies(info);
+     if (m_vkd->vkCreateRenderPass(m_vkd->device(), &info, nullptr, &result) != VK_SUCCESS)
+       throw DxvkError("DxvkMetaBlitRenderPass: Failed to create render pass");
+     return result;
+@@ -385,6 +387,7 @@ namespace dxvk {
+     info.pDependencies          = nullptr;
+     
+     VkRenderPass result = VK_NULL_HANDLE;
++    xbFixedDependencies(info);
+     if (m_vkd->vkCreateRenderPass(m_vkd->device(), &info, nullptr, &result) != VK_SUCCESS)
+       throw DxvkError("DxvkMetaBlitObjects: Failed to create render pass");
+     return result;
+@@ -522,7 +525,7 @@ namespace dxvk {
      rsState.sType               = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
      rsState.pNext               = nullptr;
      rsState.flags               = 0;
@@ -1013,10 +1204,31 @@ index 7956b2e..452b56d 100644
      rsState.polygonMode         = VK_POLYGON_MODE_FILL;
      rsState.cullMode            = VK_CULL_MODE_NONE;
 diff --git a/src/dxvk/dxvk_meta_copy.cpp b/src/dxvk/dxvk_meta_copy.cpp
-index ed79bb4..e77242f 100644
+index ed79bb4..266ab25 100644
 --- a/src/dxvk/dxvk_meta_copy.cpp
 +++ b/src/dxvk/dxvk_meta_copy.cpp
-@@ -595,7 +595,7 @@ namespace dxvk {
+@@ -1,3 +1,4 @@
++#include "dxvk_renderpass.h"
+ #include "dxvk_device.h"
+ #include "dxvk_meta_copy.h"
+ 
+@@ -122,6 +123,7 @@ namespace dxvk {
+     info.dependencyCount        = dependencies.size();
+     info.pDependencies          = dependencies.data();
+ 
++    xbFixedDependencies(info);
+     VkRenderPass result = VK_NULL_HANDLE;
+     if (m_vkd->vkCreateRenderPass(m_vkd->device(), &info, nullptr, &result) != VK_SUCCESS)
+       throw DxvkError("DxvkMetaCopyRenderPass: Failed to create render pass");
+@@ -432,6 +434,7 @@ namespace dxvk {
+     info.dependencyCount        = 0;
+     info.pDependencies          = nullptr;
+ 
++    xbFixedDependencies(info);
+     VkRenderPass result = VK_NULL_HANDLE;
+     if (m_vkd->vkCreateRenderPass(m_vkd->device(), &info, nullptr, &result) != VK_SUCCESS)
+       throw DxvkError("DxvkMetaCopyObjects: Failed to create render pass");
+@@ -595,7 +598,7 @@ namespace dxvk {
      rsState.sType               = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
      rsState.pNext               = nullptr;
      rsState.flags               = 0;
@@ -1025,6 +1237,107 @@ index ed79bb4..e77242f 100644
      rsState.rasterizerDiscardEnable = VK_FALSE;
      rsState.polygonMode         = VK_POLYGON_MODE_FILL;
      rsState.cullMode            = VK_CULL_MODE_NONE;
+diff --git a/src/dxvk/dxvk_meta_mipgen.cpp b/src/dxvk/dxvk_meta_mipgen.cpp
+index 297da07..a796e1f 100644
+--- a/src/dxvk/dxvk_meta_mipgen.cpp
++++ b/src/dxvk/dxvk_meta_mipgen.cpp
+@@ -1,3 +1,4 @@
++#include "dxvk_renderpass.h"
+ #include "dxvk_meta_mipgen.h"
+ 
+ namespace dxvk {
+@@ -96,6 +97,7 @@ namespace dxvk {
+     info.dependencyCount        = subpassDeps.size();
+     info.pDependencies          = subpassDeps.data();
+     
++    xbFixedDependencies(info);
+     VkRenderPass result = VK_NULL_HANDLE;
+     if (m_vkd->vkCreateRenderPass(m_vkd->device(), &info, nullptr, &result) != VK_SUCCESS)
+       throw DxvkError("DxvkMetaMipGenRenderPass: Failed to create render pass");
+diff --git a/src/dxvk/dxvk_meta_resolve.cpp b/src/dxvk/dxvk_meta_resolve.cpp
+index 55dde83..bf4e647 100644
+--- a/src/dxvk/dxvk_meta_resolve.cpp
++++ b/src/dxvk/dxvk_meta_resolve.cpp
+@@ -1,3 +1,4 @@
++#include "dxvk_renderpass.h"
+ #include "dxvk_device.h"
+ #include "dxvk_meta_resolve.h"
+ 
+@@ -127,6 +128,7 @@ namespace dxvk {
+     info.pDependencies          = dependencies.data();
+ 
+     VkRenderPass result = VK_NULL_HANDLE;
++    xbFixedDependencies(info);
+     if (m_vkd->vkCreateRenderPass(m_vkd->device(), &info, nullptr, &result) != VK_SUCCESS)
+       throw DxvkError("DxvkMetaResolveRenderPass: Failed to create render pass");
+     return result;
+@@ -451,6 +453,7 @@ namespace dxvk {
+     info.pDependencies          = nullptr;
+ 
+     VkRenderPass result = VK_NULL_HANDLE;
++    xbFixedDependencies(info);
+     if (m_vkd->vkCreateRenderPass(m_vkd->device(), &info, nullptr, &result) != VK_SUCCESS)
+       throw DxvkError("DxvkMetaResolveObjects: Failed to create render pass");
+     return result;
+diff --git a/src/dxvk/dxvk_renderpass.cpp b/src/dxvk/dxvk_renderpass.cpp
+index 0dae186..cf8c537 100644
+--- a/src/dxvk/dxvk_renderpass.cpp
++++ b/src/dxvk/dxvk_renderpass.cpp
+@@ -208,6 +208,23 @@ namespace dxvk {
+         ops.barrier.dstAccess, 0 };
+     }
+     
++    // Qualcomm: the same dependencies for every pass, so all passes are compatible as the
++    // specification asks, and no pass starts writing while an earlier one still reads
++    if (g_xbAdreno) {
++      const VkPipelineStageFlags fb = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
++        | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
++      const VkAccessFlags wr = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++      const VkAccessFlags rd = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
++
++      subpassDeps[0] = { VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, fb,
++        VK_ACCESS_MEMORY_WRITE_BIT, wr | rd | VK_ACCESS_SHADER_READ_BIT, 0 };
++      subpassDeps[1] = { 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT };
++      subpassDeps[2] = { 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++        wr | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 };
++      subpassDepCount = 3;
++    }
++
+     VkRenderPassCreateInfo info;
+     info.sType                        = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+     info.pNext                        = nullptr;
+diff --git a/src/dxvk/dxvk_renderpass.h b/src/dxvk/dxvk_renderpass.h
+index a5e1055..88cb155 100644
+--- a/src/dxvk/dxvk_renderpass.h
++++ b/src/dxvk/dxvk_renderpass.h
+@@ -8,8 +8,26 @@
+ #include "dxvk_include.h"
+ #include "dxvk_limits.h"
+ 
++#include "../util/util_math.h"
++
+ namespace dxvk {
+ 
++  // Qualcomm: one fixed set of dependencies for the small copy passes, so that passes, framebuffers
++  // and pipelines are compatible as the specification asks
++  inline void xbFixedDependencies(VkRenderPassCreateInfo& info) {
++    if (!g_xbAdreno) return;
++    static const VkPipelineStageFlags fb = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
++      | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
++    static const VkAccessFlags rw = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
++      | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++    static const VkSubpassDependency deps[2] = {
++      { VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, fb, VK_ACCESS_MEMORY_WRITE_BIT, rw, 0 },
++      { 0, VK_SUBPASS_EXTERNAL, fb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, rw, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 } };
++    info.dependencyCount = 2;
++    info.pDependencies = deps;
++  }
++
++
+   class DxvkDevice;
+   
+   /**
 diff --git a/src/dxvk/hud/dxvk_hud.cpp b/src/dxvk/hud/dxvk_hud.cpp
 index c4c3b54..79edd45 100644
 --- a/src/dxvk/hud/dxvk_hud.cpp
@@ -1315,10 +1628,10 @@ index 3c65c70..614f91d 100644
      auto bi = reinterpret_cast<const __m128i*>(b);
  
 diff --git a/src/util/util_math.h b/src/util/util_math.h
-index fdb3762..d9f3f40 100644
+index fdb3762..0cace97 100644
 --- a/src/util/util_math.h
 +++ b/src/util/util_math.h
-@@ -2,6 +2,10 @@
+@@ -2,6 +2,12 @@
  
  #include <cmath>
  
@@ -1326,14 +1639,16 @@ index fdb3762..d9f3f40 100644
 +extern uint32_t g_xbClipDistance, g_xbDepthClamp, g_xbAstcDecode;
 +extern "C" uint32_t g_xbASTC;
 +extern "C" uint32_t g_xbBC;
++extern "C" uint32_t g_xbScaled;
++extern "C" uint32_t g_xbAdreno;
  namespace dxvk {
    
    constexpr size_t CACHE_LINE_SIZE = 64;
 diff --git a/src/util/util_matrix.cpp b/src/util/util_matrix.cpp
-index 2c5e931..9f24869 100644
+index 2c5e931..3d95705 100644
 --- a/src/util/util_matrix.cpp
 +++ b/src/util/util_matrix.cpp
-@@ -229,4 +229,7 @@ namespace dxvk {
+@@ -229,4 +229,9 @@ namespace dxvk {
      return os;
    }
  
@@ -1343,6 +1658,8 @@ index 2c5e931..9f24869 100644
 +uint32_t g_xbClipDistance = 1, g_xbDepthClamp = 1, g_xbAstcDecode = 0;
 +extern "C" { __attribute__((visibility("default"))) uint32_t g_xbASTC = 0; }
 +extern "C" { __attribute__((visibility("default"))) uint32_t g_xbBC = 1; }
++extern "C" { __attribute__((visibility("default"))) uint32_t g_xbAdreno = 0; }
++extern "C" { __attribute__((visibility("default"))) uint32_t g_xbScaled = 0; } // vertex formats to emulate: 1 SHORT2, 2 SHORT4, 4 UBYTE4
 diff --git a/src/util/util_vector.h b/src/util/util_vector.h
 index 77cdf29..482a3d6 100644
 --- a/src/util/util_vector.h
@@ -1364,6 +1681,30 @@ index 77cdf29..482a3d6 100644
    }
  
  }
+diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
+index faa5155..d38507d 100644
+--- a/src/vulkan/vulkan_loader.cpp
++++ b/src/vulkan/vulkan_loader.cpp
+@@ -1,8 +1,18 @@
+ #include "vulkan_loader.h"
+ 
++#ifdef __ANDROID__
++extern "C" PFN_vkGetInstanceProcAddr g_xbGipa;
++#endif
++
+ namespace dxvk::vk {
+ 
+-  static const PFN_vkGetInstanceProcAddr GetInstanceProcAddr = vkGetInstanceProcAddr;
++  // the port's window layer can name another Vulkan library (custom GPU driver)
++  static PFN_vkVoidFunction GetInstanceProcAddr(VkInstance instance, const char* name) {
++#ifdef __ANDROID__
++    if (g_xbGipa) return g_xbGipa(instance, name);
++#endif
++    return vkGetInstanceProcAddr(instance, name);
++  }
+ 
+   PFN_vkVoidFunction LibraryLoader::sym(const char* name) const {
+     return dxvk::vk::GetInstanceProcAddr(nullptr, name);
 diff --git a/src/vulkan/vulkan_presenter.cpp b/src/vulkan/vulkan_presenter.cpp
 index 0181100..bae6a30 100644
 --- a/src/vulkan/vulkan_presenter.cpp
