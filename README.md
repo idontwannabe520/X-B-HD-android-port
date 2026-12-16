@@ -4,6 +4,8 @@ An unofficial port of the PC version of X-Blades HD (GOG) to 64-bit Android, mad
 
 **This repository has no game files, no game code and no APK.** It has only the tools that do the translation and the code written for the port. You need your own copy of the game.
 
+> **Get the game:** [X-Blades HD on GOG](https://www.gog.com/en/game/xblades_hd). The port only works with this version.
+
 **It is not a ready-made build kit.** Some steps are still done by hand and are not described in full. It is here for people who want to read it or work on it.
 
 ## Status
@@ -26,7 +28,7 @@ The game is playable on an iQOO Neo 8 Pro (Dimensity 9200+), close to 60 FPS at 
 
 ## What you would need
 
-- X-Blades HD from GOG. `xblades.exe` must be 4,586,328 bytes; other versions will not work.
+- [X-Blades HD from GOG](https://www.gog.com/en/game/xblades_hd). `xblades.exe` must be 4,586,328 bytes; other versions will not work.
 - Linux, clang, Python 3 with `pefile`, `capstone` and Pillow, Android NDK r27d, and the Android build tools
 - dxvk-native `native-1.9.2b` with `patches/dxvk_android.patch`, and the SDL2 headers
 - An arm64 phone with Android 11 or newer and Vulkan 1.1
